@@ -4,21 +4,35 @@ use chrono::Local;
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "windows")]
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread;
 use zip::write::SimpleFileOptions;
-use zip::{ZipArchive, ZipWriter};
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 enum Language {
     En,
     Uk,
     Ru,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+enum CompressionMode {
+    Stored,
+    Fast,
+    Compact,
+}
+
+impl Default for CompressionMode {
+    fn default() -> Self {
+        Self::Fast
+    }
 }
 
 fn default_max_backups() -> usize {
@@ -37,6 +51,8 @@ struct AppSettings {
     max_backups_per_profile: usize,
     #[serde(default = "default_max_folder_mb")]
     max_folder_size_mb: u64,
+    #[serde(default)]
+    compression_mode: CompressionMode,
 }
 
 impl Default for AppSettings {
@@ -46,6 +62,7 @@ impl Default for AppSettings {
             auto_backup_on_restore: true,
             max_backups_per_profile: default_max_backups(),
             max_folder_size_mb: default_max_folder_mb(),
+            compression_mode: CompressionMode::Fast,
         }
     }
 }
@@ -82,6 +99,11 @@ struct Texts {
     language_label: &'static str,
     safety_label: &'static str,
     auto_backup_checkbox: &'static str,
+    compression_label: &'static str,
+    compression_hint: &'static str,
+    comp_stored: &'static str,
+    comp_fast: &'static str,
+    comp_compact: &'static str,
     rotation_label: &'static str,
     rotation_hint: &'static str,
     size_limit_label: &'static str,
@@ -123,7 +145,7 @@ fn get_texts(lang: Language) -> Texts {
             cancel: "Cancel",
             comment_hint: "Snapshot note (e.g., Before installing mods)...",
             create_backup: "Create Backup",
-            archiving: "Archiving...",
+            archiving: "Archiving",
             open_folder: "Open Folder",
             snapshots_header: "SNAPSHOT HISTORY",
             no_snapshots: "No snapshots yet. Create your first backup above.",
@@ -141,6 +163,11 @@ fn get_texts(lang: Language) -> Texts {
             language_label: "Interface Language",
             safety_label: "Rollback Protection",
             auto_backup_checkbox: "Create an automatic safety backup before restoring",
+            compression_label: "Archive Compression Mode",
+            compression_hint: "Use Fast or Store for large mod folders (500 MB+):",
+            comp_stored: "Store (Instant)",
+            comp_fast: "Fast (Balanced)",
+            comp_compact: "Compact",
             rotation_label: "Snapshot Limit per Profile",
             rotation_hint: "Oldest snapshots are automatically deleted when the limit is exceeded:",
             size_limit_label: "Max Folder Size Protection",
@@ -167,7 +194,7 @@ fn get_texts(lang: Language) -> Texts {
             cancel: "Скасувати",
             comment_hint: "Коментар (наприклад: Перед встановленням модів)...",
             create_backup: "Створити бекап",
-            archiving: "Архівація...",
+            archiving: "Архівація",
             open_folder: "Відкрити папку",
             snapshots_header: "ІСТОРІЯ СНАПШОТІВ",
             no_snapshots: "Снапшотів поки немає. Створіть перший бекап вище.",
@@ -185,6 +212,11 @@ fn get_texts(lang: Language) -> Texts {
             language_label: "Мова інтерфейсу",
             safety_label: "Захист під час відкату",
             auto_backup_checkbox: "Автоматично створювати страхувальний бекап перед відновленням",
+            compression_label: "Режим стиснення архіву",
+            compression_hint: "Для великих папок з модами (500+ МБ) краще Швидке або Без стиснення:",
+            comp_stored: "Без стиснення",
+            comp_fast: "Швидке",
+            comp_compact: "Сильне",
             rotation_label: "Ліміт снапшотів на профіль",
             rotation_hint: "Найстаріші снапшоти видаляються автоматично при перевищенні ліміту:",
             size_limit_label: "Захист від занадто великих папок",
@@ -211,7 +243,7 @@ fn get_texts(lang: Language) -> Texts {
             cancel: "Отмена",
             comment_hint: "Комментарий (например: Перед установкой модов)...",
             create_backup: "Создать бэкап",
-            archiving: "Архивация...",
+            archiving: "Архивация",
             open_folder: "Открыть папку",
             snapshots_header: "ИСТОРИЯ СНАПШОТОВ",
             no_snapshots: "Снапшотов пока нет. Создай первый бэкап выше.",
@@ -229,6 +261,11 @@ fn get_texts(lang: Language) -> Texts {
             language_label: "Язык интерфейса",
             safety_label: "Защита при откате",
             auto_backup_checkbox: "Автоматически создавать страховочный бэкап перед восстановлением",
+            compression_label: "Скорость сжатия архива",
+            compression_hint: "Для больших папок с модами (500+ МБ) лучше Быстрое или Без сжатия:",
+            comp_stored: "Без сжатия",
+            comp_fast: "Быстрое",
+            comp_compact: "Сильное",
             rotation_label: "Лимит снапшотов на профиль",
             rotation_hint: "Самые старые снапшоты удаляются автоматически при превышении лимита:",
             size_limit_label: "Защита от слишком больших папок",
@@ -279,6 +316,7 @@ struct SaveVaultApp {
     backups: Vec<BackupMeta>,
     status_msg: Option<(String, bool)>,
     backup_rx: Option<Receiver<Result<(), String>>>,
+    backup_progress: Option<Arc<(AtomicUsize, AtomicUsize)>>,
 }
 
 impl SaveVaultApp {
@@ -302,6 +340,7 @@ impl SaveVaultApp {
             backups: Vec::new(),
             status_msg: None,
             backup_rx: None,
+            backup_progress: None,
         };
 
         app.load_settings();
@@ -432,6 +471,24 @@ impl SaveVaultApp {
         total
     }
 
+    fn count_files(path: &Path) -> usize {
+        if path.is_file() {
+            return 1;
+        }
+        let mut count = 0;
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    count += Self::count_files(&p);
+                } else if p.is_file() {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
     fn total_storage_mb(&self) -> f64 {
         let bytes = Self::calculate_path_size(&self.data_dir.join("backups"));
         (bytes as f64 / (1024.0 * 1024.0) * 100.0).round() / 100.0
@@ -449,7 +506,6 @@ impl SaveVaultApp {
             return;
         }
 
-        // Проверка размера папки перед запуском архивации
         if self.settings.max_folder_size_mb > 0 {
             let size_bytes = Self::calculate_path_size(target);
             let size_mb = size_bytes / (1024 * 1024);
@@ -465,7 +521,13 @@ impl SaveVaultApp {
         let data_dir = self.data_dir.clone();
         let default_comment = t.default_comment.to_string();
         let max_backups = self.settings.max_backups_per_profile;
+        let compression_mode = self.settings.compression_mode;
         let ctx_clone = ctx.clone();
+
+        let progress = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+        let progress_worker = Arc::clone(&progress);
+        self.backup_progress = Some(progress);
+
         let (tx, rx) = mpsc::channel();
         self.backup_rx = Some(rx);
 
@@ -476,22 +538,37 @@ impl SaveVaultApp {
                 &comment,
                 &default_comment,
                 max_backups,
+                compression_mode,
+                Some(&progress_worker),
+                Some(&ctx_clone),
             );
             let _ = tx.send(res);
             ctx_clone.request_repaint();
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn perform_backup_job(
         data_dir: &Path,
         profile: &Profile,
         comment: &str,
         default_comment: &str,
         max_backups: usize,
+        compression_mode: CompressionMode,
+        progress: Option<&Arc<(AtomicUsize, AtomicUsize)>>,
+        ctx: Option<&egui::Context>,
     ) -> Result<(), String> {
         let target = Path::new(&profile.target_path);
         if !target.exists() {
             return Err(format!("Path not found: {}", profile.target_path));
+        }
+
+        if let Some(prog) = progress {
+            let total = Self::count_files(target);
+            prog.1.store(total, Ordering::Relaxed);
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
         }
 
         let prof_dir = data_dir.join("backups").join(&profile.id);
@@ -503,23 +580,41 @@ impl SaveVaultApp {
         let meta_path = prof_dir.join(format!("{stamp}.json"));
 
         let file = File::create(&zip_path).map_err(|e| e.to_string())?;
-        let mut zip = ZipWriter::new(file);
-        let options =
-            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let writer = BufWriter::with_capacity(512 * 1024, file);
+        let mut zip = ZipWriter::new(writer);
+
+        let options = match compression_mode {
+            CompressionMode::Stored => {
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored)
+            }
+            CompressionMode::Fast => SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Deflated)
+                .compression_level(Some(1)),
+            CompressionMode::Compact => {
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated)
+            }
+        };
 
         if target.is_file() {
             let name = target.file_name().unwrap_or_default().to_string_lossy();
             zip.start_file(name.as_ref(), options)
                 .map_err(|e| e.to_string())?;
-            let mut f = File::open(target).map_err(|e| e.to_string())?;
-            let mut buf = Vec::new();
-            f.read_to_end(&mut buf).map_err(|e| e.to_string())?;
-            zip.write_all(&buf).map_err(|e| e.to_string())?;
+            let f = File::open(target).map_err(|e| e.to_string())?;
+            let mut reader = BufReader::with_capacity(256 * 1024, f);
+            io::copy(&mut reader, &mut zip).map_err(|e| e.to_string())?;
+
+            if let Some(prog) = progress {
+                prog.0.fetch_add(1, Ordering::Relaxed);
+                if let Some(c) = ctx {
+                    c.request_repaint();
+                }
+            }
         } else {
-            Self::add_dir_to_zip(&mut zip, target, target, options)?;
+            Self::add_dir_to_zip(&mut zip, target, target, options, progress, ctx)?;
         }
 
-        zip.finish().map_err(|e| e.to_string())?;
+        let mut finished_writer = zip.finish().map_err(|e| e.to_string())?;
+        finished_writer.flush().map_err(|e| e.to_string())?;
 
         let meta = BackupMeta {
             timestamp: pretty_time,
@@ -550,7 +645,6 @@ impl SaveVaultApp {
             .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("zip"))
             .collect();
 
-        // Сортировка по имени файла (самые старые первыми)
         zips.sort();
         while zips.len() > max_backups {
             let oldest = zips.remove(0);
@@ -560,11 +654,13 @@ impl SaveVaultApp {
         }
     }
 
-    fn add_dir_to_zip(
-        zip: &mut ZipWriter<File>,
+    fn add_dir_to_zip<W: Write + io::Seek>(
+        zip: &mut ZipWriter<W>,
         base: &Path,
         current: &Path,
         options: SimpleFileOptions,
+        progress: Option<&Arc<(AtomicUsize, AtomicUsize)>>,
+        ctx: Option<&egui::Context>,
     ) -> Result<(), String> {
         for entry in fs::read_dir(current).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
@@ -576,14 +672,20 @@ impl SaveVaultApp {
                 if !rel_str.is_empty() {
                     let _ = zip.add_directory(format!("{rel_str}/"), options);
                 }
-                Self::add_dir_to_zip(zip, base, &path, options)?;
+                Self::add_dir_to_zip(zip, base, &path, options, progress, ctx)?;
             } else if path.is_file() {
                 zip.start_file(rel_str, options)
                     .map_err(|e| e.to_string())?;
-                let mut f = File::open(&path).map_err(|e| e.to_string())?;
-                let mut buf = Vec::new();
-                f.read_to_end(&mut buf).map_err(|e| e.to_string())?;
-                zip.write_all(&buf).map_err(|e| e.to_string())?;
+                let f = File::open(&path).map_err(|e| e.to_string())?;
+                let mut reader = BufReader::with_capacity(256 * 1024, f);
+                io::copy(&mut reader, zip).map_err(|e| e.to_string())?;
+
+                if let Some(prog) = progress {
+                    prog.0.fetch_add(1, Ordering::Relaxed);
+                    if let Some(c) = ctx {
+                        c.request_repaint();
+                    }
+                }
             }
         }
         Ok(())
@@ -601,6 +703,9 @@ impl SaveVaultApp {
                 t.auto_safety_comment,
                 t.default_comment,
                 self.settings.max_backups_per_profile,
+                self.settings.compression_mode,
+                None,
+                None,
             );
         }
 
@@ -618,17 +723,20 @@ impl SaveVaultApp {
         }
 
         match File::open(zip_path_str) {
-            Ok(file) => match ZipArchive::new(file) {
-                Ok(mut archive) => {
-                    if let Err(e) = archive.extract(target) {
-                        self.status_msg = Some((format!("Error: {e}"), true));
-                        return;
+            Ok(file) => {
+                let reader = BufReader::with_capacity(256 * 1024, file);
+                match ZipArchive::new(reader) {
+                    Ok(mut archive) => {
+                        if let Err(e) = archive.extract(target) {
+                            self.status_msg = Some((format!("Error: {e}"), true));
+                            return;
+                        }
+                        self.refresh_backups();
+                        self.status_msg = Some((t.restored_ok.to_string(), false));
                     }
-                    self.refresh_backups();
-                    self.status_msg = Some((t.restored_ok.to_string(), false));
+                    Err(e) => self.status_msg = Some((format!("Error: {e}"), true)),
                 }
-                Err(e) => self.status_msg = Some((format!("Error: {e}"), true)),
-            },
+            }
             Err(e) => self.status_msg = Some((format!("Error: {e}"), true)),
         }
     }
@@ -655,10 +763,10 @@ impl eframe::App for SaveVaultApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let t = get_texts(self.settings.language);
 
-        // Проверка завершения фоновой архивации
         if let Some(rx) = &self.backup_rx {
             if let Ok(result) = rx.try_recv() {
                 self.backup_rx = None;
+                self.backup_progress = None;
                 match result {
                     Ok(()) => {
                         self.comment_input.clear();
@@ -673,6 +781,12 @@ impl eframe::App for SaveVaultApp {
         }
 
         let is_archiving = self.backup_rx.is_some();
+        let progress_vals = self.backup_progress.as_ref().map(|p| {
+            (
+                p.0.load(Ordering::Relaxed),
+                p.1.load(Ordering::Relaxed),
+            )
+        });
 
         // Левая боковая панель
         egui::SidePanel::left("left_sidebar")
@@ -683,7 +797,7 @@ impl eframe::App for SaveVaultApp {
                 ui.horizontal(|ui| {
                     ui.heading("SaveVault");
                     ui.label(
-                        egui::RichText::new("v0.4")
+                        egui::RichText::new("v0.4.1")
                             .small()
                             .color(egui::Color32::from_rgb(96, 165, 250)),
                     );
@@ -950,6 +1064,43 @@ impl eframe::App for SaveVaultApp {
 
                         ui.add_space(10.0);
 
+                        // Режим сжатия
+                        egui::Frame::group(ui.style())
+                            .fill(egui::Color32::from_rgb(27, 31, 40))
+                            .inner_margin(14.0)
+                            .show(ui, |ui| {
+                                ui.label(egui::RichText::new(t.compression_label).strong());
+                                ui.label(egui::RichText::new(t.compression_hint).small().weak());
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    let modes = [
+                                        (CompressionMode::Stored, t.comp_stored),
+                                        (CompressionMode::Fast, t.comp_fast),
+                                        (CompressionMode::Compact, t.comp_compact),
+                                    ];
+                                    for (mode_val, label) in modes {
+                                        let active = self.settings.compression_mode == mode_val;
+                                        let fill = if active {
+                                            egui::Color32::from_rgb(37, 99, 235)
+                                        } else {
+                                            egui::Color32::from_rgb(36, 41, 54)
+                                        };
+                                        if ui
+                                            .add_sized(
+                                                [135.0, 32.0],
+                                                egui::Button::new(label).fill(fill),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.settings.compression_mode = mode_val;
+                                            self.save_settings();
+                                        }
+                                    }
+                                });
+                            });
+
+                        ui.add_space(10.0);
+
                         // Авто-страховка при откате
                         egui::Frame::group(ui.style())
                             .fill(egui::Color32::from_rgb(27, 31, 40))
@@ -1017,7 +1168,7 @@ impl eframe::App for SaveVaultApp {
                                 ui.label(egui::RichText::new(t.size_limit_hint).small().weak());
                                 ui.add_space(6.0);
                                 ui.horizontal(|ui| {
-                                    let limits = [250u64, 500, 1024, 0];
+                                    let limits = [250u64, 500, 1024, 2048, 0];
                                     for mb in limits {
                                         let label = if mb == 0 {
                                             t.unlimited.to_string()
@@ -1032,7 +1183,7 @@ impl eframe::App for SaveVaultApp {
                                         };
                                         if ui
                                             .add_sized(
-                                                [95.0, 30.0],
+                                                [88.0, 30.0],
                                                 egui::Button::new(label).fill(fill),
                                             )
                                             .clicked()
@@ -1091,13 +1242,18 @@ impl eframe::App for SaveVaultApp {
                                         !is_archiving,
                                         egui::TextEdit::singleline(&mut self.comment_input)
                                             .hint_text(t.comment_hint)
-                                            .desired_width(300.0),
+                                            .desired_width(280.0),
                                     );
 
                                     let btn_label = if is_archiving {
-                                        t.archiving
+                                        match progress_vals {
+                                            Some((done, total)) if total > 0 => {
+                                                format!("{} ({done}/{total})...", t.archiving)
+                                            }
+                                            _ => format!("{}...", t.archiving),
+                                        }
                                     } else {
-                                        t.create_backup
+                                        t.create_backup.to_string()
                                     };
 
                                     if ui
@@ -1105,7 +1261,7 @@ impl eframe::App for SaveVaultApp {
                                             !is_archiving,
                                             egui::Button::new(btn_label)
                                                 .fill(egui::Color32::from_rgb(37, 99, 235))
-                                                .min_size(egui::vec2(135.0, 30.0)),
+                                                .min_size(egui::vec2(155.0, 30.0)),
                                         )
                                         .clicked()
                                     {
@@ -1120,6 +1276,20 @@ impl eframe::App for SaveVaultApp {
                                         Self::open_in_explorer(Path::new(&profile.target_path));
                                     }
                                 });
+
+                                if is_archiving {
+                                    if let Some((done, total)) = progress_vals {
+                                        if total > 0 {
+                                            ui.add_space(6.0);
+                                            let frac = (done as f32 / total as f32).clamp(0.0, 1.0);
+                                            ui.add(
+                                                egui::ProgressBar::new(frac)
+                                                    .desired_height(6.0)
+                                                    .show_percentage(),
+                                            );
+                                        }
+                                    }
+                                }
                             });
 
                         ui.add_space(12.0);
