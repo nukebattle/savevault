@@ -25,7 +25,7 @@ A lightweight native Windows utility written in **Rust** with **egui** for creat
 Make sure [Rust](https://www.rust-lang.org/) (`rustc` and `cargo`) is installed.
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/savevault.git
+git clone https://github.com/nukebattle/savevault.git
 cd savevault
 cargo build --release
 ```
