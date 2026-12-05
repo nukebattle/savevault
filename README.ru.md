@@ -25,7 +25,7 @@
 Убедитесь, что установлен [Rust](https://www.rust-lang.org/) (`rustc` и `cargo`).
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/savevault.git
+git clone https://github.com/nukebattle/savevault.git
 cd savevault
 cargo build --release
 ```
