@@ -41,7 +41,7 @@ cargo build --release
 
 Нажмите на превью ниже, чтобы посмотреть полную демонстрацию на YouTube:
 
-[![Демонстрация SaveVault](https://github.com/user-attachments/assets/75155678-8cac-44fd-ae18-6a79e9790b36)]((https://youtu.be/IEXdVdfGO9c))
+[![Демонстрация SaveVault](https://github.com/user-attachments/assets/75155678-8cac-44fd-ae18-6a79e9790b36)](https://youtu.be/IEXdVdfGO9c)
 
 ## 👤 Автор
 
