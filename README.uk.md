@@ -37,6 +37,12 @@ cargo build --release
 Профілі, налаштування та архіви зберігаються локально у каталозі користувача:
 `%USERPROFILE%\.savevault_rs`
 
+## Демонстрація
+
+Натисніть на прев'ю нижче, щоб переглянути повну демонстрацію на YouTube:
+
+[![Демонстрація SaveVault](https://github.com/user-attachments/assets/75155678-8cac-44fd-ae18-6a79e9790b36)](https://youtu.be/IEXdVdfGO9c)
+
 ## 👤 Автор
 
 Створив **Nukebattle**.
