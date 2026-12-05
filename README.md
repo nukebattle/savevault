@@ -37,6 +37,15 @@ The compiled executable will be located at `target/release/savevault.exe`.
 Profiles, settings, and backup archives are stored locally in your user directory:
 `%USERPROFILE%\.savevault_rs`
 
+## Demo
+
+Click the preview below to watch the full demo on YouTube:
+
+[![SaveVault Demo](https://github.com/user-attachments/assets/75155678-8cac-44fd-ae18-6a79e9790b36)](https://youtu.be/IEXdVdfGO9c)
+
+
+
+
 ## 👤 Author
 
 Created by **Nukebattle**.
