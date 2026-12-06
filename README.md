@@ -48,7 +48,7 @@ Click the preview below to watch the full demo on YouTube:
 
 ## 👤 Author
 
-Created by **Nukebattle**.
+Created by **Nukebattle** — Devlog & updates on Telegram: [@nukebattle](https://t.me/nukebattle).
 
 ## 📄 License
 
