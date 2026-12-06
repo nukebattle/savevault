@@ -11,7 +11,8 @@ A lightweight native Windows utility written in **Rust** with **egui** for creat
 - **Safe Rollback Protection:** Automatically creates a safety backup of the current folder state before restoring an older snapshot (toggleable in Settings).
 - **Background Archiving & Large Folder Guard:** Compression runs in a background thread so the UI stays responsive, while a configurable folder size limit prevents accidentally archiving huge game directories.
 - **Snapshot Auto-Rotation:** Automatically removes the oldest backups when a profile exceeds the configured snapshot limit.
-- **Multi-Language UI:** Switch seamlessly between English, Українська, and Русский in Settings.
+- **Multi-Language UI:** Switch seamlessly between English, Українська, Русский, Deutsch, Español, Français, Português, and Türkçe in Settings.
+- **Update Check & What's New:** Automatic background release check via GitHub with a "What's New" modal after updates.
 - **Single Portable Executable:** Compiles into a standalone `savevault.exe` with no runtime dependencies required.
 
 ## 📥 Download & Run
