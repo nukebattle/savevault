@@ -45,7 +45,7 @@ cargo build --release
 
 ## 👤 Автор
 
-Создал **Nukebattle**.
+Создал **Nukebattle** — девлог и обновления в Telegram: [@nukebattle](https://t.me/nukebattle).
 
 ## 📄 Лицензия
 
