@@ -1,8 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use chrono::Local;
+mod i18n;
+mod sound_ui;
+
+use i18n::{get_texts, Language};
+use chrono::{Datelike, Local};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
+use std::f32::consts::PI;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -10,58 +15,312 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-const CURRENT_VERSION: &str = "0.4.2";
+const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const GITHUB_LATEST_URL: &str =
     "https://api.github.com/repos/nukebattle/savevault/releases/latest";
+
+// Write beside the destination so replacement stays on the same filesystem.
+fn write_json_atomic(path: &Path, json: &str) -> io::Result<()> {
+    static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
+    let mut temp = path.as_os_str().to_os_string();
+    temp.push(format!(".{}.{}.tmp", std::process::id(), NEXT_TEMP.fetch_add(1, Ordering::Relaxed)));
+    let temp = PathBuf::from(temp);
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+    let result = (|| {
+        file.write_all(json.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+#[cfg(test)]
+mod atomic_json_tests {
+    use super::*;
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            loop {
+                let path = std::env::temp_dir().join(format!(
+                    "savevault-atomic-test-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed),
+                ));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Self(path),
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => panic!("Cannot create isolated test directory: {err}"),
+                }
+            }
+        }
+
+        fn entry_count(&self) -> usize {
+            fs::read_dir(&self.0).unwrap().count()
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn creates_json_without_leftover_temp_files() {
+        let dir = TestDir::new();
+        let path = dir.0.join("settings.json");
+        let json = serde_json::json!({"enabled": true, "name": "SaveVault"});
+        write_json_atomic(&path, &json.to_string()).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved, json);
+        assert_eq!(dir.entry_count(), 1);
+    }
+
+    #[test]
+    fn replaces_existing_json_with_shorter_content() {
+        let dir = TestDir::new();
+        let path = dir.0.join("profiles.json");
+        write_json_atomic(&path, r#"[{"name":"first"},{"name":"second"}]"#).unwrap();
+        write_json_atomic(&path, "[]").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[]");
+        assert_eq!(dir.entry_count(), 1);
+    }
+
+    #[test]
+    fn failed_replacement_preserves_destination_and_removes_temp() {
+        let dir = TestDir::new();
+        let path = dir.0.join("settings.json");
+        fs::create_dir(&path).unwrap();
+        let marker = path.join("keep.txt");
+        fs::write(&marker, "unchanged").unwrap();
+        assert!(write_json_atomic(&path, "{}").is_err());
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "unchanged");
+        assert_eq!(dir.entry_count(), 1);
+    }
+
+    #[test]
+    fn missing_parent_returns_error() {
+        let dir = TestDir::new();
+        let path = dir.0.join("missing").join("settings.json");
+        assert!(write_json_atomic(&path, "{}").is_err());
+        assert_eq!(dir.entry_count(), 0);
+    }
+}
+
+static WAV_SUCCESS: OnceLock<Vec<u8>> = OnceLock::new();
+static WAV_ERROR: OnceLock<Vec<u8>> = OnceLock::new();
+static WAV_DELETE: OnceLock<Vec<u8>> = OnceLock::new();
+static WAV_NOTIFY: OnceLock<Vec<u8>> = OnceLock::new();
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SoundKind {
+    Success,
+    Error,
+    Delete,
+    Notify,
+}
+
+fn encode_pcm_wav(sample_rate: u32, samples: &[f32]) -> Vec<u8> {
+    let data_bytes = (samples.len() * 2) as u32;
+    let file_size = 36 + data_bytes;
+
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&file_size.to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+
+    for &s in samples {
+        let pcm = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+        wav.extend_from_slice(&pcm.to_le_bytes());
+    }
+    wav
+}
+
+fn build_success_wav() -> Vec<u8> {
+    let sr = 44100u32;
+    let total = (sr as f32 * 0.42) as usize;
+    let mut buf = Vec::with_capacity(total);
+    for i in 0..total {
+        let t = i as f32 / sr as f32;
+        let mut s = 0.0f32;
+        if t < 0.18 {
+            let env = (t / 0.012).min(1.0) * (-t * 14.0).exp();
+            s += ((2.0 * PI * 523.25 * t).sin() + 0.25 * (2.0 * PI * 1046.5 * t).sin())
+                * env
+                * 0.35;
+        }
+        if t >= 0.12 {
+            let t2 = t - 0.12;
+            let env = (t2 / 0.012).min(1.0) * (-t2 * 9.5).exp();
+            s += ((2.0 * PI * 783.99 * t2).sin() + 0.2 * (2.0 * PI * 1567.98 * t2).sin())
+                * env
+                * 0.40;
+        }
+        buf.push(s);
+    }
+    encode_pcm_wav(sr, &buf)
+}
+
+fn build_error_wav() -> Vec<u8> {
+    let sr = 44100u32;
+    let total = (sr as f32 * 0.38) as usize;
+    let mut buf = Vec::with_capacity(total);
+    for i in 0..total {
+        let t = i as f32 / sr as f32;
+        let mut s = 0.0f32;
+        // Первый низкий тон (E4 -> 329.63 Гц)
+        if t < 0.16 {
+            let env = (t / 0.010).min(1.0) * (-t * 15.0).exp();
+            let wave = (2.0 * PI * 329.63 * t).sin() + 0.22 * (2.0 * PI * 659.26 * t).sin();
+            s += wave * env * 0.36;
+        }
+        // Второй более низкий тон (Bb3 -> 233.08 Гц)
+        if t >= 0.14 {
+            let t2 = t - 0.14;
+            let env = (t2 / 0.010).min(1.0) * (-t2 * 11.0).exp();
+            let wave = (2.0 * PI * 233.08 * t2).sin() + 0.25 * (2.0 * PI * 466.16 * t2).sin();
+            s += wave * env * 0.40;
+        }
+        buf.push(s);
+    }
+    encode_pcm_wav(sr, &buf)
+}
+
+fn build_delete_wav() -> Vec<u8> {
+    let sr = 44100u32;
+    let dur = 0.22f32;
+    let total = (sr as f32 * dur) as usize;
+    let mut buf = Vec::with_capacity(total);
+    let mut phase = 0.0f32;
+    for i in 0..total {
+        let t = i as f32 / sr as f32;
+        let progress = t / dur;
+        let freq = 620.0 - 380.0 * progress;
+        phase += 2.0 * PI * freq / sr as f32;
+        let env = (t / 0.008).min(1.0) * (1.0 - progress).powf(1.6);
+        buf.push(phase.sin() * env * 0.32);
+    }
+    encode_pcm_wav(sr, &buf)
+}
+
+fn build_notify_wav() -> Vec<u8> {
+    let sr = 44100u32;
+    let total = (sr as f32 * 0.20) as usize;
+    let mut buf = Vec::with_capacity(total);
+    for i in 0..total {
+        let t = i as f32 / sr as f32;
+        let env = (t / 0.006).min(1.0) * (-t * 18.0).exp();
+        let wave = (2.0 * PI * 880.0 * t).sin() + 0.18 * (2.0 * PI * 1318.51 * t).sin();
+        buf.push(wave * env * 0.30);
+    }
+    encode_pcm_wav(sr, &buf)
+}
+
+#[cfg(target_os = "windows")]
+mod win_audio {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    const SND_ASYNC: u32 = 0x0001;
+    const SND_NODEFAULT: u32 = 0x0002;
+    const SND_MEMORY: u32 = 0x0004;
+    const SND_FILENAME: u32 = 0x00020000;
+
+    #[link(name = "winmm")]
+    extern "system" {
+        fn PlaySoundW(psz_sound: *const u16, hmod: isize, fdw_sound: u32) -> i32;
+    }
+
+    pub fn play_memory_wav(wav_bytes: &'static [u8]) {
+        unsafe {
+            PlaySoundW(
+                wav_bytes.as_ptr() as *const u16,
+                0,
+                SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
+            );
+        }
+    }
+
+    pub fn play_wav_file(path: &Path) -> bool {
+        let wide: Vec<u16> = OsStr::new(path)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe { PlaySoundW(wide.as_ptr(), 0, SND_FILENAME | SND_ASYNC | SND_NODEFAULT) != 0 }
+    }
+}
+
+fn validate_wav_header(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < 44 {
+        return false;
+    }
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut hdr = [0u8; 16];
+    if f.read_exact(&mut hdr).is_err() {
+        return false;
+    }
+    &hdr[0..4] == b"RIFF" && &hdr[8..12] == b"WAVE" && &hdr[12..16] == b"fmt "
+}
+
+fn trigger_sound(kind: SoundKind, custom_path: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        let trimmed = custom_path.trim();
+        if !trimmed.is_empty() {
+            let p = Path::new(trimmed);
+            if validate_wav_header(p) && win_audio::play_wav_file(p) {
+                return;
+            }
+        }
+        let wav = match kind {
+            SoundKind::Success => WAV_SUCCESS.get_or_init(build_success_wav),
+            SoundKind::Error => WAV_ERROR.get_or_init(build_error_wav),
+            SoundKind::Delete => WAV_DELETE.get_or_init(build_delete_wav),
+            SoundKind::Notify => WAV_NOTIFY.get_or_init(build_notify_wav),
+        };
+        win_audio::play_memory_wav(wav.as_slice());
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (kind, custom_path);
+    }
+}
 
 #[derive(Deserialize, Clone)]
 struct GithubRelease {
     tag_name: String,
     html_url: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
-enum Language {
-    En,
-    Uk,
-    Ru,
-    De,
-    Es,
-    Fr,
-    Pt,
-    Tr,
-}
-
-impl Language {
-    const ALL: [Language; 8] = [
-        Language::En,
-        Language::Uk,
-        Language::Ru,
-        Language::De,
-        Language::Es,
-        Language::Fr,
-        Language::Pt,
-        Language::Tr,
-    ];
-
-    fn native_name(&self) -> &'static str {
-        match self {
-            Language::En => "English",
-            Language::Uk => "Українська",
-            Language::Ru => "Русский",
-            Language::De => "Deutsch",
-            Language::Es => "Español",
-            Language::Fr => "Français",
-            Language::Pt => "Português",
-            Language::Tr => "Türkçe",
-        }
-    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +333,19 @@ enum CompressionMode {
 impl Default for CompressionMode {
     fn default() -> Self {
         Self::Fast
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+enum SnowMode {
+    Auto,
+    On,
+    Off,
+}
+
+impl Default for SnowMode {
+    fn default() -> Self {
+        Self::Auto
     }
 }
 
@@ -109,6 +381,22 @@ struct AppSettings {
     check_updates_on_startup: bool,
     #[serde(default = "default_ignore_patterns")]
     ignore_patterns: String,
+    #[serde(default = "default_true")]
+    sound_enabled: bool,
+    #[serde(default, alias = "custom_sound_path")]
+    custom_sound_success: String,
+    #[serde(default)]
+    custom_sound_error: String,
+    #[serde(default)]
+    custom_sound_delete: String,
+    #[serde(default)]
+    custom_sound_notify: String,
+    #[serde(default = "default_true")]
+    notify_on_complete: bool,
+    #[serde(default = "default_true")]
+    animations_enabled: bool,
+    #[serde(default)]
+    snow_mode: SnowMode,
 }
 
 impl Default for AppSettings {
@@ -122,618 +410,18 @@ impl Default for AppSettings {
             last_seen_version: String::new(),
             check_updates_on_startup: true,
             ignore_patterns: default_ignore_patterns(),
+            sound_enabled: true,
+            custom_sound_success: String::new(),
+            custom_sound_error: String::new(),
+            custom_sound_delete: String::new(),
+            custom_sound_notify: String::new(),
+            notify_on_complete: true,
+            animations_enabled: true,
+            snow_mode: SnowMode::Auto,
         }
     }
 }
 
-struct Texts {
-    add_profile: &'static str,
-    settings: &'static str,
-    profiles_header: &'static str,
-    new_profile_title: &'static str,
-    new_profile_sub: &'static str,
-    profile_name_label: &'static str,
-    profile_name_hint: &'static str,
-    choose_folder: &'static str,
-    no_folder_selected: &'static str,
-    save: &'static str,
-    cancel: &'static str,
-    comment_hint: &'static str,
-    create_backup: &'static str,
-    archiving: &'static str,
-    open_folder: &'static str,
-    snapshots_header: &'static str,
-    no_snapshots: &'static str,
-    restore: &'static str,
-    delete_btn: &'static str,
-    pin_btn: &'static str,
-    unpin_btn: &'static str,
-    empty_title: &'static str,
-    empty_sub: &'static str,
-    hide: &'static str,
-    backup_created: &'static str,
-    restored_ok: &'static str,
-    snapshot_deleted: &'static str,
-    profile_created: &'static str,
-    fill_all_fields: &'static str,
-    settings_title: &'static str,
-    language_label: &'static str,
-    safety_label: &'static str,
-    auto_backup_checkbox: &'static str,
-    compression_label: &'static str,
-    compression_hint: &'static str,
-    comp_stored: &'static str,
-    comp_fast: &'static str,
-    comp_compact: &'static str,
-    rotation_label: &'static str,
-    rotation_hint: &'static str,
-    size_limit_label: &'static str,
-    size_limit_hint: &'static str,
-    ignore_label: &'static str,
-    ignore_hint: &'static str,
-    unlimited: &'static str,
-    storage_label: &'static str,
-    open_storage_btn: &'static str,
-    back_btn: &'static str,
-    default_comment: &'static str,
-    auto_safety_comment: &'static str,
-    folder_too_large: fn(u64, u64) -> String,
-    whats_new_title: &'static str,
-    whats_new_items: &'static [&'static str],
-    got_it: &'static str,
-    check_updates_label: &'static str,
-    update_available_prefix: &'static str,
-    download_btn: &'static str,
-}
-
-fn err_too_large_en(actual: u64, limit: u64) -> String {
-    format!("Folder is too large ({actual} MB). Limit: {limit} MB (change in Settings).")
-}
-
-fn err_too_large_uk(actual: u64, limit: u64) -> String {
-    format!("Папка занадто велика ({actual} МБ). Ліміт: {limit} МБ (змінюється в Налаштуваннях).")
-}
-
-fn err_too_large_ru(actual: u64, limit: u64) -> String {
-    format!("Папка слишком большая ({actual} МБ). Лимит: {limit} МБ (можно изменить в Настройках).")
-}
-
-fn err_too_large_de(actual: u64, limit: u64) -> String {
-    format!("Ordner ist zu groß ({actual} MB). Limit: {limit} MB (in den Einstellungen änderbar).")
-}
-
-fn err_too_large_es(actual: u64, limit: u64) -> String {
-    format!("La carpeta es demasiado grande ({actual} MB). Límite: {limit} MB (cámbialo en Ajustes).")
-}
-
-fn err_too_large_fr(actual: u64, limit: u64) -> String {
-    format!("Le dossier est trop volumineux ({actual} Mo). Limite : {limit} Mo (dans les Paramètres).")
-}
-
-fn err_too_large_pt(actual: u64, limit: u64) -> String {
-    format!("A pasta é grande demais ({actual} MB). Limite: {limit} MB (altere em Configurações).")
-}
-
-fn err_too_large_tr(actual: u64, limit: u64) -> String {
-    format!("Klasör çok büyük ({actual} MB). Sınır: {limit} MB (Ayarlar'dan değiştirilebilir).")
-}
-
-fn get_texts(lang: Language) -> Texts {
-    match lang {
-        Language::En => Texts {
-            add_profile: "+ Add Profile",
-            settings: "Settings",
-            profiles_header: "PROFILES",
-            new_profile_title: "New Profile",
-            new_profile_sub: "Select a game save folder, mod directory, or config folder.",
-            profile_name_label: "Profile Name:",
-            profile_name_hint: "e.g., Cyberpunk 2077 Saves",
-            choose_folder: "Choose Folder...",
-            no_folder_selected: "No folder selected",
-            save: "Save Profile",
-            cancel: "Cancel",
-            comment_hint: "Snapshot note (e.g., Before installing mods)...",
-            create_backup: "Create Backup",
-            archiving: "Archiving",
-            open_folder: "Open Folder",
-            snapshots_header: "SNAPSHOT HISTORY",
-            no_snapshots: "No snapshots yet. Create your first backup above.",
-            restore: "Restore",
-            delete_btn: "Delete",
-            pin_btn: "Pin",
-            unpin_btn: "Unpin",
-            empty_title: "Welcome to SaveVault",
-            empty_sub: "Click '+ Add Profile' on the left to add your first folder.",
-            hide: "Hide",
-            backup_created: "Backup created successfully!",
-            restored_ok: "Files restored successfully!",
-            snapshot_deleted: "Snapshot deleted.",
-            profile_created: "Profile added!",
-            fill_all_fields: "Enter a profile name and select a folder.",
-            settings_title: "Settings",
-            language_label: "Interface Language",
-            safety_label: "Rollback Protection",
-            auto_backup_checkbox: "Create an automatic safety backup before restoring",
-            compression_label: "Archive Compression Mode",
-            compression_hint: "Use Fast or Store for large mod folders (500 MB+):",
-            comp_stored: "Store (Instant)",
-            comp_fast: "Fast (Balanced)",
-            comp_compact: "Compact",
-            rotation_label: "Snapshot Limit per Profile",
-            rotation_hint: "Oldest unpinned snapshots are automatically deleted when exceeded:",
-            size_limit_label: "Max Folder Size Protection",
-            size_limit_hint: "Prevents accidental archiving of huge game directories:",
-            ignore_label: "Ignore Patterns",
-            ignore_hint: "Comma-separated masks or folders to skip (e.g., *.log, *.tmp, cache/):",
-            unlimited: "Unlimited",
-            storage_label: "Backup Storage",
-            open_storage_btn: "Open Storage Folder",
-            back_btn: "Back",
-            default_comment: "Manual backup",
-            auto_safety_comment: "[Auto-safety backup before restore]",
-            folder_too_large: err_too_large_en,
-            whats_new_title: "What's New in v0.4.2",
-            whats_new_items: &[
-                "Added German, Spanish, French, Portuguese, and Turkish languages.",
-                "Added snapshot pinning (Pin) to protect important backups from rotation.",
-                "Added Ignore Patterns to skip logs, temp files, and cache folders.",
-                "Added automatic update checks via GitHub.",
-            ],
-            got_it: "Got it",
-            check_updates_label: "Check for updates on startup",
-            update_available_prefix: "New version available:",
-            download_btn: "Download",
-        },
-        Language::Uk => Texts {
-            add_profile: "+ Додати профіль",
-            settings: "Налаштування",
-            profiles_header: "ПРОФІЛІ",
-            new_profile_title: "Новий профіль",
-            new_profile_sub: "Оберіть папку зі збереженнями гри, модами або конфігами.",
-            profile_name_label: "Назва профілю:",
-            profile_name_hint: "Наприклад: S.T.A.L.K.E.R. 2 Saves",
-            choose_folder: "Обрати папку...",
-            no_folder_selected: "Папку не обрано",
-            save: "Зберегти",
-            cancel: "Скасувати",
-            comment_hint: "Коментар (наприклад: Перед встановленням модів)...",
-            create_backup: "Створити бекап",
-            archiving: "Архівація",
-            open_folder: "Відкрити папку",
-            snapshots_header: "ІСТОРІЯ СНАПШОТІВ",
-            no_snapshots: "Снапшотів поки немає. Створіть перший бекап вище.",
-            restore: "Відновити",
-            delete_btn: "Видалити",
-            pin_btn: "Закріпити",
-            unpin_btn: "Відкріпити",
-            empty_title: "Ласкаво просимо до SaveVault",
-            empty_sub: "Натисніть «+ Додати профіль» зліва, щоб додати першу папку.",
-            hide: "Сховати",
-            backup_created: "Бекап успішно створено!",
-            restored_ok: "Файли успішно відновлено!",
-            snapshot_deleted: "Снапшот видалено.",
-            profile_created: "Профіль додано!",
-            fill_all_fields: "Введіть назву профілю та оберіть папку.",
-            settings_title: "Налаштування",
-            language_label: "Мова інтерфейсу",
-            safety_label: "Захист під час відкату",
-            auto_backup_checkbox: "Автоматично створювати страхувальний бекап перед відновленням",
-            compression_label: "Режим стиснення архіву",
-            compression_hint: "Для великих папок з модами (500+ МБ) краще Швидке або Без стиснення:",
-            comp_stored: "Без стиснення",
-            comp_fast: "Швидке",
-            comp_compact: "Сильне",
-            rotation_label: "Ліміт снапшотів на профіль",
-            rotation_hint: "Найстаріші незакріплені снапшоти видаляються при перевищенні ліміту:",
-            size_limit_label: "Захист від занадто великих папок",
-            size_limit_hint: "Блокує випадкову архівацію величезних папок з іграми:",
-            ignore_label: "Винятки (Ignore list)",
-            ignore_hint: "Маски файлів і папок через кому (наприклад: *.log, *.tmp, cache/):",
-            unlimited: "Без ліміту",
-            storage_label: "Сховище бекапів",
-            open_storage_btn: "Відкрити папку сховища",
-            back_btn: "Назад",
-            default_comment: "Ручний бекап",
-            auto_safety_comment: "[Авто-страховка перед відкатом]",
-            folder_too_large: err_too_large_uk,
-            whats_new_title: "Що нового у v0.4.2",
-            whats_new_items: &[
-                "Додано німецьку, іспанську, французьку, португальську та турецьку мови.",
-                "Додано закріплення важливих снапшотів (Pin), щоб авто-ротація їх не видаляла.",
-                "Додано фільтри винятків (Ignore list) для пропуску логів і кешу.",
-                "Додано автоматичну перевірку оновлень через GitHub.",
-            ],
-            got_it: "Зрозуміло",
-            check_updates_label: "Перевіряти оновлення під час запуску",
-            update_available_prefix: "Доступна нова версія:",
-            download_btn: "Завантажити",
-        },
-        Language::Ru => Texts {
-            add_profile: "+ Добавить профиль",
-            settings: "Настройки",
-            profiles_header: "ПРОФИЛИ",
-            new_profile_title: "Новый профиль",
-            new_profile_sub: "Выбери папку с сохранениями игры, модами или конфигами.",
-            profile_name_label: "Название профиля:",
-            profile_name_hint: "Например: GTA V Mods",
-            choose_folder: "Выбрать папку...",
-            no_folder_selected: "Папка не выбрана",
-            save: "Сохранить",
-            cancel: "Отмена",
-            comment_hint: "Комментарий (например: Перед установкой модов)...",
-            create_backup: "Создать бэкап",
-            archiving: "Архивация",
-            open_folder: "Открыть папку",
-            snapshots_header: "ИСТОРИЯ СНАПШОТОВ",
-            no_snapshots: "Снапшотов пока нет. Создай первый бэкап выше.",
-            restore: "Восстановить",
-            delete_btn: "Удалить",
-            pin_btn: "Закрепить",
-            unpin_btn: "Открепить",
-            empty_title: "Добро пожаловать в SaveVault",
-            empty_sub: "Нажми «+ Добавить профиль» слева, чтобы добавить первую папку.",
-            hide: "Скрыть",
-            backup_created: "Бэкап успешно создан!",
-            restored_ok: "Файлы успешно восстановлены!",
-            snapshot_deleted: "Снапшот удалён.",
-            profile_created: "Профиль добавлен!",
-            fill_all_fields: "Введи название профиля и выбери папку.",
-            settings_title: "Настройки",
-            language_label: "Язык интерфейса",
-            safety_label: "Защита при откате",
-            auto_backup_checkbox: "Автоматически создавать страховочный бэкап перед восстановлением",
-            compression_label: "Скорость сжатия архива",
-            compression_hint: "Для больших папок с модами (500+ МБ) лучше Быстрое или Без сжатия:",
-            comp_stored: "Без сжатия",
-            comp_fast: "Быстрое",
-            comp_compact: "Сильное",
-            rotation_label: "Лимит снапшотов на профиль",
-            rotation_hint: "Самые старые незакреплённые снапшоты удаляются при превышении лимита:",
-            size_limit_label: "Защита от слишком больших папок",
-            size_limit_hint: "Предупреждает при попытке заархивировать гигантскую папку с игрой:",
-            ignore_label: "Исключения (Ignore list)",
-            ignore_hint: "Маски файлов и папок через запятую (например: *.log, *.tmp, cache/):",
-            unlimited: "Без лимита",
-            storage_label: "Хранилище бэкапов",
-            open_storage_btn: "Открыть папку хранилища",
-            back_btn: "Назад",
-            default_comment: "Ручной бэкап",
-            auto_safety_comment: "[Авто-страховка перед откатом]",
-            folder_too_large: err_too_large_ru,
-            whats_new_title: "Что нового в v0.4.2",
-            whats_new_items: &[
-                "Добавлены немецкий, испанский, французский, португальский и турецкий языки.",
-                "Добавлено закрепление важных снапшотов (Pin) от автоудаления при ротации.",
-                "Добавлен список исключений (Ignore list) для пропуска логов, кэша и мусора.",
-                "Добавлена автоматическая проверка обновлений через GitHub.",
-            ],
-            got_it: "Понятно",
-            check_updates_label: "Проверять обновления при запуске",
-            update_available_prefix: "Доступна новая версия:",
-            download_btn: "Скачать",
-        },
-        Language::De => Texts {
-            add_profile: "+ Profil hinzufügen",
-            settings: "Einstellungen",
-            profiles_header: "PROFILE",
-            new_profile_title: "Neues Profil",
-            new_profile_sub: "Wähle einen Spielstand-, Mod- oder Konfigurationsordner.",
-            profile_name_label: "Profilname:",
-            profile_name_hint: "z. B. Cyberpunk 2077 Spielstände",
-            choose_folder: "Ordner wählen...",
-            no_folder_selected: "Kein Ordner gewählt",
-            save: "Speichern",
-            cancel: "Abbrechen",
-            comment_hint: "Notiz (z. B. Vor der Mod-Installation)...",
-            create_backup: "Backup erstellen",
-            archiving: "Archiviere",
-            open_folder: "Ordner öffnen",
-            snapshots_header: "SNAPSHOT-VERLAUF",
-            no_snapshots: "Noch keine Snapshots. Erstelle oben dein erstes Backup.",
-            restore: "Wiederherstellen",
-            delete_btn: "Löschen",
-            pin_btn: "Anheften",
-            unpin_btn: "Lösen",
-            empty_title: "Willkommen bei SaveVault",
-            empty_sub: "Klicke links auf „+ Profil hinzufügen“, um deinen ersten Ordner anzulegen.",
-            hide: "Ausblenden",
-            backup_created: "Backup erfolgreich erstellt!",
-            restored_ok: "Dateien erfolgreich wiederhergestellt!",
-            snapshot_deleted: "Snapshot gelöscht.",
-            profile_created: "Profil hinzugefügt!",
-            fill_all_fields: "Gib einen Profilnamen ein und wähle einen Ordner.",
-            settings_title: "Einstellungen",
-            language_label: "Sprache der Oberfläche",
-            safety_label: "Rollback-Schutz",
-            auto_backup_checkbox: "Vor dem Wiederherstellen automatisch ein Sicherheits-Backup anlegen",
-            compression_label: "Komprimierungsmodus",
-            compression_hint: "Für große Mod-Ordner (500+ MB) Schnell oder Speichern nutzen:",
-            comp_stored: "Ohne (Sofort)",
-            comp_fast: "Schnell",
-            comp_compact: "Kompakt",
-            rotation_label: "Snapshot-Limit pro Profil",
-            rotation_hint: "Älteste nicht angeheftete Snapshots werden automatisch gelöscht:",
-            size_limit_label: "Schutz vor zu großen Ordnern",
-            size_limit_hint: "Verhindert versehentliches Archivieren riesiger Spielordner:",
-            ignore_label: "Ausschlüsse (Ignore-Liste)",
-            ignore_hint: "Kommagetrennte Masken oder Ordner (z. B. *.log, *.tmp, cache/):",
-            unlimited: "Unbegrenzt",
-            storage_label: "Backup-Speicher",
-            open_storage_btn: "Speicherordner öffnen",
-            back_btn: "Zurück",
-            default_comment: "Manuelles Backup",
-            auto_safety_comment: "[Auto-Sicherheitsbackup vor Wiederherstellung]",
-            folder_too_large: err_too_large_de,
-            whats_new_title: "Neuigkeiten in v0.4.2",
-            whats_new_items: &[
-                "Deutsch, Spanisch, Französisch, Portugiesisch und Türkisch hinzugefügt.",
-                "Snapshot-Anheften (Pin) zum Schutz vor automatischem Löschen hinzugefügt.",
-                "Ausschlussliste (Ignore-Liste) für Logs und Cache-Ordner hinzugefügt.",
-                "Automatische Update-Prüfung über GitHub hinzugefügt.",
-            ],
-            got_it: "Verstanden",
-            check_updates_label: "Beim Start nach Updates suchen",
-            update_available_prefix: "Neue Version verfügbar:",
-            download_btn: "Herunterladen",
-        },
-        Language::Es => Texts {
-            add_profile: "+ Añadir perfil",
-            settings: "Ajustes",
-            profiles_header: "PERFILES",
-            new_profile_title: "Nuevo perfil",
-            new_profile_sub: "Elige una carpeta de partidas guardadas, mods o configuraciones.",
-            profile_name_label: "Nombre del perfil:",
-            profile_name_hint: "Ej.: Partidas Cyberpunk 2077",
-            choose_folder: "Elegir carpeta...",
-            no_folder_selected: "Ninguna carpeta elegida",
-            save: "Guardar",
-            cancel: "Cancelar",
-            comment_hint: "Nota (ej.: Antes de instalar mods)...",
-            create_backup: "Crear copia",
-            archiving: "Comprimiendo",
-            open_folder: "Abrir carpeta",
-            snapshots_header: "HISTORIAL DE COPIAS",
-            no_snapshots: "Aún no hay copias. Crea la primera arriba.",
-            restore: "Restaurar",
-            delete_btn: "Eliminar",
-            pin_btn: "Fijar",
-            unpin_btn: "Desfijar",
-            empty_title: "Bienvenido a SaveVault",
-            empty_sub: "Pulsa «+ Añadir perfil» a la izquierda para agregar tu primera carpeta.",
-            hide: "Ocultar",
-            backup_created: "¡Copia creada con éxito!",
-            restored_ok: "¡Archivos restaurados con éxito!",
-            snapshot_deleted: "Copia eliminada.",
-            profile_created: "¡Perfil añadido!",
-            fill_all_fields: "Escribe un nombre de perfil y elige una carpeta.",
-            settings_title: "Ajustes",
-            language_label: "Idioma de la interfaz",
-            safety_label: "Protección al restaurar",
-            auto_backup_checkbox: "Crear una copia de seguridad automática antes de restaurar",
-            compression_label: "Modo de compresión",
-            compression_hint: "Para carpetas de mods grandes (500+ MB) usa Rápida o Sin compresión:",
-            comp_stored: "Sin compresión",
-            comp_fast: "Rápida",
-            comp_compact: "Compacta",
-            rotation_label: "Límite de copias por perfil",
-            rotation_hint: "Las copias no fijadas más antiguas se borran al pasar el límite:",
-            size_limit_label: "Límite de tamaño de carpeta",
-            size_limit_hint: "Evita comprimir por error carpetas enormes de juegos:",
-            ignore_label: "Exclusiones (Ignore list)",
-            ignore_hint: "Máscaras o carpetas separadas por comas (ej.: *.log, *.tmp, cache/):",
-            unlimited: "Sin límite",
-            storage_label: "Almacenamiento de copias",
-            open_storage_btn: "Abrir carpeta de copias",
-            back_btn: "Volver",
-            default_comment: "Copia manual",
-            auto_safety_comment: "[Copia automática antes de restaurar]",
-            folder_too_large: err_too_large_es,
-            whats_new_title: "Novedades en v0.4.2",
-            whats_new_items: &[
-                "Añadidos alemán, español, francés, portugués y turco.",
-                "Añadida opción para fijar copias importantes y evitar su borrado.",
-                "Añadida lista de exclusiones para omitir registros y caché.",
-                "Añadida comprobación automática de actualizaciones en GitHub.",
-            ],
-            got_it: "Entendido",
-            check_updates_label: "Buscar actualizaciones al iniciar",
-            update_available_prefix: "Nueva versión disponible:",
-            download_btn: "Descargar",
-        },
-        Language::Fr => Texts {
-            add_profile: "+ Ajouter un profil",
-            settings: "Paramètres",
-            profiles_header: "PROFILS",
-            new_profile_title: "Nouveau profil",
-            new_profile_sub: "Choisissez un dossier de sauvegardes, de mods ou de config.",
-            profile_name_label: "Nom du profil :",
-            profile_name_hint: "Ex. : Sauvegardes Cyberpunk 2077",
-            choose_folder: "Choisir un dossier...",
-            no_folder_selected: "Aucun dossier sélectionné",
-            save: "Enregistrer",
-            cancel: "Annuler",
-            comment_hint: "Note (ex. : Avant installation des mods)...",
-            create_backup: "Créer une sauvegarde",
-            archiving: "Archivage",
-            open_folder: "Ouvrir le dossier",
-            snapshots_header: "HISTORIQUE DES SNAPSHOTS",
-            no_snapshots: "Aucun snapshot pour l'instant. Créez-en un ci-dessus.",
-            restore: "Restaurer",
-            delete_btn: "Supprimer",
-            pin_btn: "Épingler",
-            unpin_btn: "Détacher",
-            empty_title: "Bienvenue dans SaveVault",
-            empty_sub: "Cliquez sur « + Ajouter un profil » à gauche pour ajouter un dossier.",
-            hide: "Masquer",
-            backup_created: "Sauvegarde créée avec succès !",
-            restored_ok: "Fichiers restaurés avec succès !",
-            snapshot_deleted: "Snapshot supprimé.",
-            profile_created: "Profil ajouté !",
-            fill_all_fields: "Saisissez un nom de profil et choisissez un dossier.",
-            settings_title: "Paramètres",
-            language_label: "Langue de l'interface",
-            safety_label: "Protection de restauration",
-            auto_backup_checkbox: "Créer une sauvegarde de sécurité automatique avant restauration",
-            compression_label: "Mode de compression",
-            compression_hint: "Pour les gros dossiers de mods (500+ Mo), préférez Rapide ou Stockage :",
-            comp_stored: "Sans compression",
-            comp_fast: "Rapide",
-            comp_compact: "Compacte",
-            rotation_label: "Limite de snapshots par profil",
-            rotation_hint: "Les plus anciens non épinglés sont supprimés au-delà de la limite :",
-            size_limit_label: "Protection contre les gros dossiers",
-            size_limit_hint: "Évite d'archiver par erreur d'immenses dossiers de jeux :",
-            ignore_label: "Exclusions (Ignore list)",
-            ignore_hint: "Masques ou dossiers séparés par des virgules (ex. : *.log, *.tmp, cache/) :",
-            unlimited: "Illimité",
-            storage_label: "Stockage des sauvegardes",
-            open_storage_btn: "Ouvrir le dossier de stockage",
-            back_btn: "Retour",
-            default_comment: "Sauvegarde manuelle",
-            auto_safety_comment: "[Sauvegarde auto avant restauration]",
-            folder_too_large: err_too_large_fr,
-            whats_new_title: "Nouveautés de la v0.4.2",
-            whats_new_items: &[
-                "Ajout des langues allemande, espagnole, française, portugaise et turque.",
-                "Ajout de l'épinglage des snapshots pour les protéger de la rotation.",
-                "Ajout d'une liste d'exclusions pour ignorer les logs et le cache.",
-                "Ajout de la vérification automatique des mises à jour via GitHub.",
-            ],
-            got_it: "Compris",
-            check_updates_label: "Vérifier les mises à jour au démarrage",
-            update_available_prefix: "Nouvelle version disponible :",
-            download_btn: "Télécharger",
-        },
-        Language::Pt => Texts {
-            add_profile: "+ Adicionar perfil",
-            settings: "Configurações",
-            profiles_header: "PERFIS",
-            new_profile_title: "Novo perfil",
-            new_profile_sub: "Escolha uma pasta de saves, mods ou configurações.",
-            profile_name_label: "Nome do perfil:",
-            profile_name_hint: "Ex.: Saves Cyberpunk 2077",
-            choose_folder: "Escolher pasta...",
-            no_folder_selected: "Nenhuma pasta selecionada",
-            save: "Salvar",
-            cancel: "Cancelar",
-            comment_hint: "Nota (ex.: Antes de instalar mods)...",
-            create_backup: "Criar backup",
-            archiving: "Compactando",
-            open_folder: "Abrir pasta",
-            snapshots_header: "HISTÓRICO DE SNAPSHOTS",
-            no_snapshots: "Nenhum snapshot ainda. Crie o primeiro acima.",
-            restore: "Restaurar",
-            delete_btn: "Excluir",
-            pin_btn: "Fixar",
-            unpin_btn: "Desafixar",
-            empty_title: "Bem-vindo ao SaveVault",
-            empty_sub: "Clique em «+ Adicionar perfil» à esquerda para adicionar sua primeira pasta.",
-            hide: "Ocultar",
-            backup_created: "Backup criado com sucesso!",
-            restored_ok: "Arquivos restaurados com sucesso!",
-            snapshot_deleted: "Snapshot excluído.",
-            profile_created: "Perfil adicionado!",
-            fill_all_fields: "Digite um nome de perfil e escolha uma pasta.",
-            settings_title: "Configurações",
-            language_label: "Idioma da interface",
-            safety_label: "Proteção na restauração",
-            auto_backup_checkbox: "Criar um backup de segurança automático antes de restaurar",
-            compression_label: "Modo de compressão",
-            compression_hint: "Para pastas grandes de mods (500+ MB), use Rápida ou Sem compressão:",
-            comp_stored: "Sem compressão",
-            comp_fast: "Rápida",
-            comp_compact: "Compacta",
-            rotation_label: "Limite de snapshots por perfil",
-            rotation_hint: "Os mais antigos não fixados são removidos ao passar do limite:",
-            size_limit_label: "Limite de tamanho da pasta",
-            size_limit_hint: "Evita compactar por engano pastas gigantes de jogos:",
-            ignore_label: "Exclusões (Ignore list)",
-            ignore_hint: "Máscaras ou pastas separadas por vírgula (ex.: *.log, *.tmp, cache/):",
-            unlimited: "Ilimitado",
-            storage_label: "Armazenamento de backups",
-            open_storage_btn: "Abrir pasta de backups",
-            back_btn: "Voltar",
-            default_comment: "Backup manual",
-            auto_safety_comment: "[Backup automático antes de restaurar]",
-            folder_too_large: err_too_large_pt,
-            whats_new_title: "Novidades da v0.4.2",
-            whats_new_items: &[
-                "Adicionados alemão, espanhol, francês, português e turco.",
-                "Adicionada fixação de snapshots para protegê-los da rotação.",
-                "Adicionada lista de exclusões para ignorar logs e cache.",
-                "Adicionada verificação automática de atualizações pelo GitHub.",
-            ],
-            got_it: "Entendi",
-            check_updates_label: "Verificar atualizações ao iniciar",
-            update_available_prefix: "Nova versão disponível:",
-            download_btn: "Baixar",
-        },
-        Language::Tr => Texts {
-            add_profile: "+ Profil Ekle",
-            settings: "Ayarlar",
-            profiles_header: "PROFİLLER",
-            new_profile_title: "Yeni Profil",
-            new_profile_sub: "Kayıt dosyası, mod veya yapılandırma klasörü seçin.",
-            profile_name_label: "Profil Adı:",
-            profile_name_hint: "Örn.: Cyberpunk 2077 Kayıtları",
-            choose_folder: "Klasör Seç...",
-            no_folder_selected: "Klasör seçilmedi",
-            save: "Kaydet",
-            cancel: "İptal",
-            comment_hint: "Not (örn.: Mod kurmadan önce)...",
-            create_backup: "Yedek Oluştur",
-            archiving: "Arşivleniyor",
-            open_folder: "Klasörü Aç",
-            snapshots_header: "ANLIK GÖRÜNTÜ GEÇMİŞİ",
-            no_snapshots: "Henüz kayıt yok. Yukarıdan ilk yedeği oluşturun.",
-            restore: "Geri Yükle",
-            delete_btn: "Sil",
-            pin_btn: "Sabitle",
-            unpin_btn: "Kaldır",
-            empty_title: "SaveVault'a Hoş Geldiniz",
-            empty_sub: "İlk klasörünüzü eklemek için soldan «+ Profil Ekle» düğmesine basın.",
-            hide: "Gizle",
-            backup_created: "Yedek başarıyla oluşturuldu!",
-            restored_ok: "Dosyalar başarıyla geri yüklendi!",
-            snapshot_deleted: "Kayıt silindi.",
-            profile_created: "Profil eklendi!",
-            fill_all_fields: "Bir profil adı girin ve klasör seçin.",
-            settings_title: "Ayarlar",
-            language_label: "Arayüz Dili",
-            safety_label: "Geri Yükleme Koruması",
-            auto_backup_checkbox: "Geri yüklemeden önce otomatik güvenlik yedeği al",
-            compression_label: "Arşiv Sıkıştırma Modu",
-            compression_hint: "Büyük mod klasörleri (500+ MB) için Hızlı veya Sıkıştırmasız seçin:",
-            comp_stored: "Sıkıştırmasız",
-            comp_fast: "Hızlı",
-            comp_compact: "Kompakt",
-            rotation_label: "Profil Başına Kayıt Sınırı",
-            rotation_hint: "Sınır aşıldığında sabitlenmemiş en eski kayıtlar otomatik silinir:",
-            size_limit_label: "Büyük Klasör Koruması",
-            size_limit_hint: "Devasa oyun klasörlerinin yanlışlıkla arşivlenmesini önler:",
-            ignore_label: "Yoksayılanlar (Ignore list)",
-            ignore_hint: "Virgülle ayrılmış dosya maskeleri veya klasörler (örn.: *.log, *.tmp, cache/):",
-            unlimited: "Sınırsız",
-            storage_label: "Yedek Depolama",
-            open_storage_btn: "Depo Klasörünü Aç",
-            back_btn: "Geri",
-            default_comment: "Manuel yedek",
-            auto_safety_comment: "[Geri yükleme öncesi oto-yedek]",
-            folder_too_large: err_too_large_tr,
-            whats_new_title: "v0.4.2 Yenilikleri",
-            whats_new_items: &[
-                "Almanca, İspanyolca, Fransızca, Portekizce ve Türkçe dilleri eklendi.",
-                "Önemli yedekleri otomatik silinmeye karşı korumak için sabitleme (Pin) eklendi.",
-                "Günlük ve önbellek dosyalarını atlamak için yoksayma listesi eklendi.",
-                "GitHub üzerinden otomatik güncelleme kontrolü eklendi.",
-            ],
-            got_it: "Anladım",
-            check_updates_label: "Başlangıçta güncellemeleri denetle",
-            update_available_prefix: "Yeni sürüm mevcut:",
-            download_btn: "İndir",
-        },
-    }
-}
 
 #[derive(Serialize, Deserialize, Clone)]
 struct Profile {
@@ -752,7 +440,61 @@ struct BackupMeta {
     pinned: bool,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone)]
+struct ZipEntryInfo {
+    path: String,
+    size_kb: f64,
+    is_dir: bool,
+}
+
+struct ZipViewerState {
+    title: String,
+    entries: Vec<ZipEntryInfo>,
+    search: String,
+    opened_at: Instant,
+}
+
+#[derive(Clone)]
+struct SnowFlake {
+    x: f32,
+    y: f32,
+    radius: f32,
+    speed_y: f32,
+    sway_amp: f32,
+    sway_freq: f32,
+    phase: f32,
+    alpha: u8,
+}
+
+impl SnowFlake {
+    fn generate_field(count: usize) -> Vec<Self> {
+        let mut seed: u64 = 0x5A7E_BA11_2026_1207;
+        let mut next_f32 = || -> f32 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed & 0x00FF_FFFF) as f32 / 16_777_215.0
+        };
+
+        (0..count)
+            .map(|_| {
+                let depth = next_f32(); // 0.0 (дальний план) .. 1.0 (ближний план)
+                Self {
+                    x: next_f32() * 1400.0,
+                    y: next_f32() * 900.0,
+                    radius: 1.4 + depth * 2.3,
+                    speed_y: 22.0 + depth * 38.0,
+                    sway_amp: 8.0 + depth * 16.0,
+                    sway_freq: 0.9 + next_f32() * 1.4,
+                    phase: next_f32() * PI * 2.0,
+                    alpha: (85.0 + depth * 115.0) as u8,
+                }
+            })
+            .collect()
+    }
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
 enum ActiveView {
     Main,
     AddProfile,
@@ -765,17 +507,25 @@ struct SaveVaultApp {
     profiles: Vec<Profile>,
     selected_idx: Option<usize>,
     active_view: ActiveView,
+    view_changed_at: Instant,
     new_profile_name: String,
     new_profile_path: Option<PathBuf>,
     new_profile_size_mb: Option<f64>,
     comment_input: String,
     backups: Vec<BackupMeta>,
     status_msg: Option<(String, bool)>,
+    status_shown_at: Option<Instant>,
+    last_backup_flash: Option<Instant>,
     backup_rx: Option<Receiver<Result<(), String>>>,
     backup_progress: Option<Arc<(AtomicUsize, AtomicUsize)>>,
     show_whats_new: bool,
+    whats_new_opened_at: Instant,
     update_rx: Option<Receiver<Option<GithubRelease>>>,
     latest_release: Option<GithubRelease>,
+    zip_viewer: Option<ZipViewerState>,
+    snow_flakes: Vec<SnowFlake>,
+    last_frame_time: Option<Instant>,
+    elapsed_time: f32,
 }
 
 fn parse_ver(s: &str) -> (u32, u32, u32) {
@@ -822,27 +572,37 @@ impl SaveVaultApp {
         let data_dir = home.join(".savevault_rs");
         let _ = fs::create_dir_all(data_dir.join("backups"));
 
+        let now = Instant::now();
         let mut app = Self {
             data_dir,
             settings: AppSettings::default(),
             profiles: Vec::new(),
             selected_idx: None,
             active_view: ActiveView::Main,
+            view_changed_at: now,
             new_profile_name: String::new(),
             new_profile_path: None,
             new_profile_size_mb: None,
             comment_input: String::new(),
             backups: Vec::new(),
             status_msg: None,
+            status_shown_at: None,
+            last_backup_flash: None,
             backup_rx: None,
             backup_progress: None,
             show_whats_new: false,
+            whats_new_opened_at: now,
             update_rx: None,
             latest_release: None,
+            zip_viewer: None,
+            snow_flakes: SnowFlake::generate_field(70),
+            last_frame_time: None,
+            elapsed_time: 0.0,
         };
 
         app.load_settings();
         app.show_whats_new = app.settings.last_seen_version != CURRENT_VERSION;
+        app.whats_new_opened_at = Instant::now();
         if app.settings.check_updates_on_startup {
             app.update_rx = Some(start_update_check(&cc.egui_ctx));
         }
@@ -869,6 +629,62 @@ impl SaveVaultApp {
         ctx.set_style(style);
     }
 
+    fn is_snow_active(&self) -> bool {
+        match self.settings.snow_mode {
+            SnowMode::On => true,
+            SnowMode::Off => false,
+            SnowMode::Auto => {
+                let now = Local::now();
+                let m = now.month();
+                let d = now.day();
+                (m == 12 && d >= 15) || (m == 1 && d <= 15)
+            }
+        }
+    }
+
+    fn anim_factor(&self, started_at: Instant, duration_sec: f32) -> f32 {
+        if !self.settings.animations_enabled {
+            return 1.0;
+        }
+        let t = (started_at.elapsed().as_secs_f32() / duration_sec).clamp(0.0, 1.0);
+        // Smoothstep ease-out
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    fn switch_view(&mut self, view: ActiveView) {
+        if self.active_view != view {
+            self.active_view = view;
+            self.view_changed_at = Instant::now();
+        }
+    }
+
+    fn custom_path_for(&self, kind: SoundKind) -> &str {
+        match kind {
+            SoundKind::Success => &self.settings.custom_sound_success,
+            SoundKind::Error => &self.settings.custom_sound_error,
+            SoundKind::Delete => &self.settings.custom_sound_delete,
+            SoundKind::Notify => &self.settings.custom_sound_notify,
+        }
+    }
+
+    fn play_sound(&self, kind: SoundKind) {
+        if self.settings.sound_enabled {
+            trigger_sound(kind, self.custom_path_for(kind));
+        }
+    }
+
+    fn preview_sound(&self, kind: SoundKind) {
+        trigger_sound(kind, self.custom_path_for(kind));
+    }
+
+    fn set_status(&mut self, msg: impl Into<String>, is_err: bool) {
+        self.status_msg = Some((msg.into(), is_err));
+        self.status_shown_at = Some(Instant::now());
+        if is_err {
+            self.play_sound(SoundKind::Error);
+        }
+    }
+
     fn settings_file(&self) -> PathBuf {
         self.data_dir.join("settings.json")
     }
@@ -883,7 +699,9 @@ impl SaveVaultApp {
 
     fn save_settings(&self) {
         if let Ok(json) = serde_json::to_string_pretty(&self.settings) {
-            let _ = fs::write(self.settings_file(), json);
+            if let Err(err) = write_json_atomic(&self.settings_file(), &json) {
+                eprintln!("Failed to save settings: {err}");
+            }
         }
     }
 
@@ -901,12 +719,305 @@ impl SaveVaultApp {
 
     fn save_profiles(&self) {
         if let Ok(json) = serde_json::to_string_pretty(&self.profiles) {
-            let _ = fs::write(self.profiles_file(), json);
+            if let Err(err) = write_json_atomic(&self.profiles_file(), &json) {
+                eprintln!("Failed to save profiles: {err}");
+            }
+        }
+    }
+
+    fn export_profiles(&mut self) {
+        let t = get_texts(self.settings.language);
+        let Some(mut path) = rfd::FileDialog::new()
+            .set_file_name("savevault_profiles.json")
+            .add_filter("JSON", &["json"])
+            .save_file()
+        else {
+            return;
+        };
+
+        if path.extension().is_none() {
+            path.set_extension("json");
+        }
+
+        match serde_json::to_string_pretty(&self.profiles) {
+            Ok(json) => match write_json_atomic(&path, &json) {
+                Ok(()) => {
+                    self.set_status(t.profiles_exported, false);
+                    self.play_sound(SoundKind::Notify);
+                }
+                Err(e) => {
+                    self.set_status(format!("Error: {e}"), true);
+                }
+            },
+            Err(e) => {
+                self.set_status(format!("Error: {e}"), true);
+            }
+        }
+    }
+
+    fn import_profiles(&mut self) {
+        let t = get_texts(self.settings.language);
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("JSON", &["json"])
+            .pick_file()
+        else {
+            return;
+        };
+
+        let raw = match fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(e) => {
+                self.set_status(format!("Error: {e}"), true);
+                return;
+            }
+        };
+
+        let incoming: Vec<Profile> = match serde_json::from_str(&raw) {
+            Ok(list) => list,
+            Err(_) => {
+                self.set_status(t.profiles_import_err, true);
+                return;
+            }
+        };
+
+        let base_ts = Local::now().timestamp_millis();
+        let mut added = 0usize;
+        let mut skipped = 0usize;
+
+        for item in incoming {
+            let name = item.name.trim().to_string();
+            let target_path = item.target_path.trim().to_string();
+            if name.is_empty() || target_path.is_empty() {
+                skipped += 1;
+                continue;
+            }
+
+            let exists = self
+                .profiles
+                .iter()
+                .any(|p| p.name.eq_ignore_ascii_case(&name) && p.target_path == target_path);
+
+            if exists {
+                skipped += 1;
+            } else {
+                self.profiles.push(Profile {
+                    id: format!("prof_{}_{}", base_ts, added),
+                    name,
+                    target_path,
+                });
+                added += 1;
+            }
+        }
+
+        if added > 0 {
+            self.save_profiles();
+            if self.selected_idx.is_none() {
+                self.selected_idx = Some(0);
+                self.refresh_backups();
+            }
+        }
+
+        self.set_status((t.profiles_imported)(added, skipped), false);
+        self.play_sound(SoundKind::Success);
+    }
+
+    fn export_profile_pack(&mut self, profile: &Profile) {
+        let t = get_texts(self.settings.language);
+        let safe_name: String = profile
+            .name
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let default_filename = format!("{safe_name}.svpack");
+
+        let Some(mut out_path) = rfd::FileDialog::new()
+            .set_file_name(&default_filename)
+            .add_filter("SaveVault Pack", &["svpack", "zip"])
+            .save_file()
+        else {
+            return;
+        };
+
+        if out_path.extension().is_none() {
+            out_path.set_extension("svpack");
+        }
+
+        let res: Result<(), String> = (|| {
+            let file = File::create(&out_path).map_err(|e| e.to_string())?;
+            let writer = BufWriter::with_capacity(512 * 1024, file);
+            let mut zip = ZipWriter::new(writer);
+
+            let stored_opts =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            let json_opts = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Deflated)
+                .compression_level(Some(1));
+
+            let prof_json = serde_json::to_string_pretty(profile).map_err(|e| e.to_string())?;
+            zip.start_file("profile.json", json_opts)
+                .map_err(|e| e.to_string())?;
+            zip.write_all(prof_json.as_bytes())
+                .map_err(|e| e.to_string())?;
+
+            let prof_dir = self.data_dir.join("backups").join(&profile.id);
+            if prof_dir.exists() {
+                let _ = zip.add_directory("snapshots/", stored_opts);
+                for entry in fs::read_dir(&prof_dir).map_err(|e| e.to_string())? {
+                    let entry = entry.map_err(|e| e.to_string())?;
+                    let path = entry.path();
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+                    if ext != "zip" && ext != "json" {
+                        continue;
+                    }
+                    let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    let opts = if ext == "zip" { stored_opts } else { json_opts };
+                    zip.start_file(format!("snapshots/{fname}"), opts)
+                        .map_err(|e| e.to_string())?;
+                    let f = File::open(&path).map_err(|e| e.to_string())?;
+                    let mut reader = BufReader::with_capacity(256 * 1024, f);
+                    io::copy(&mut reader, &mut zip).map_err(|e| e.to_string())?;
+                }
+            }
+
+            let mut finished = zip.finish().map_err(|e| e.to_string())?;
+            finished.flush().map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+
+        match res {
+            Ok(()) => {
+                self.set_status(t.pack_exported, false);
+                self.play_sound(SoundKind::Notify);
+            }
+            Err(e) => {
+                self.set_status(format!("Error: {e}"), true);
+            }
+        }
+    }
+
+    fn import_profile_pack(&mut self) {
+        let t = get_texts(self.settings.language);
+        let Some(pack_path) = rfd::FileDialog::new()
+            .add_filter("SaveVault Pack", &["svpack", "zip"])
+            .pick_file()
+        else {
+            return;
+        };
+
+        let res: Result<(String, usize), String> = (|| {
+            let file = File::open(&pack_path).map_err(|e| e.to_string())?;
+            let reader = BufReader::with_capacity(256 * 1024, file);
+            let mut archive = ZipArchive::new(reader).map_err(|_| t.pack_import_err.to_string())?;
+
+            let mut incoming_profile: Profile = {
+                let mut prof_entry = archive
+                    .by_name("profile.json")
+                    .map_err(|_| t.pack_import_err.to_string())?;
+                let mut raw = String::new();
+                io::Read::read_to_string(&mut prof_entry, &mut raw)
+                    .map_err(|_| t.pack_import_err.to_string())?;
+                serde_json::from_str(&raw).map_err(|_| t.pack_import_err.to_string())?
+            };
+
+            let name = incoming_profile.name.trim().to_string();
+            let target_path = incoming_profile.target_path.trim().to_string();
+            if name.is_empty() || target_path.is_empty() {
+                return Err(t.pack_import_err.to_string());
+            }
+
+            let new_id = format!("prof_{}", Local::now().timestamp_millis());
+            incoming_profile.id = new_id.clone();
+            incoming_profile.name = name.clone();
+            incoming_profile.target_path = target_path;
+
+            let dest_dir = self.data_dir.join("backups").join(&new_id);
+            fs::create_dir_all(&dest_dir).map_err(|e| e.to_string())?;
+
+            let mut snap_zips = 0usize;
+            for i in 0..archive.len() {
+                let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+                if entry.is_dir() {
+                    continue;
+                }
+                let entry_name = entry.name().replace('\\', "/");
+                if !entry_name.starts_with("snapshots/") {
+                    continue;
+                }
+                let Some(file_name) = Path::new(&entry_name).file_name().and_then(|s| s.to_str())
+                else {
+                    continue;
+                };
+                let ext = Path::new(file_name)
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                if ext != "zip" && ext != "json" {
+                    continue;
+                }
+
+                let out_file_path = dest_dir.join(file_name);
+                let mut out_file = File::create(&out_file_path).map_err(|e| e.to_string())?;
+                io::copy(&mut entry, &mut out_file).map_err(|e| e.to_string())?;
+                out_file.flush().map_err(|e| e.to_string())?;
+
+                if ext == "zip" {
+                    snap_zips += 1;
+                }
+            }
+
+            if let Ok(entries) = fs::read_dir(&dest_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.extension().and_then(|s| s.to_str()) == Some("json") {
+                        if let Ok(raw_meta) = fs::read_to_string(&p) {
+                            if let Ok(mut meta) = serde_json::from_str::<BackupMeta>(&raw_meta) {
+                                meta.zip_path = p.with_extension("zip").to_string_lossy().to_string();
+                                if let Ok(updated) = serde_json::to_string_pretty(&meta) {
+                                    if let Err(err) = write_json_atomic(&p, &updated) {
+                                        eprintln!("Failed to update imported backup metadata: {err}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            self.profiles.push(incoming_profile);
+            self.save_profiles();
+            let last_idx = self.profiles.len() - 1;
+            self.select_profile(last_idx);
+
+            Ok((name, snap_zips))
+        })();
+
+        match res {
+            Ok((name, snaps)) => {
+                self.set_status((t.pack_imported)(&name, snaps), false);
+                self.play_sound(SoundKind::Success);
+            }
+            Err(e) => {
+                self.set_status(e, true);
+            }
         }
     }
 
     fn select_profile(&mut self, idx: usize) {
         if idx < self.profiles.len() {
+            if self.selected_idx != Some(idx) || self.active_view != ActiveView::Main {
+                self.view_changed_at = Instant::now();
+            }
             self.selected_idx = Some(idx);
             self.active_view = ActiveView::Main;
             self.refresh_backups();
@@ -1052,7 +1163,7 @@ impl SaveVaultApp {
         let t = get_texts(self.settings.language);
         let target = Path::new(&profile.target_path);
         if !target.exists() {
-            self.status_msg = Some((format!("Path not found: {}", profile.target_path), true));
+            self.set_status(format!("Path not found: {}", profile.target_path), true);
             return;
         }
 
@@ -1060,10 +1171,10 @@ impl SaveVaultApp {
             let size_bytes = Self::calculate_path_size(target);
             let size_mb = size_bytes / (1024 * 1024);
             if size_mb > self.settings.max_folder_size_mb {
-                self.status_msg = Some((
+                self.set_status(
                     (t.folder_too_large)(size_mb, self.settings.max_folder_size_mb),
                     true,
-                ));
+                );
                 return;
             }
         }
@@ -1190,7 +1301,7 @@ impl SaveVaultApp {
         };
 
         let meta_json = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
-        fs::write(meta_path, meta_json).map_err(|e| e.to_string())?;
+        write_json_atomic(&meta_path, &meta_json).map_err(|e| e.to_string())?;
 
         Self::enforce_backup_limit(&prof_dir, max_backups);
         Ok(())
@@ -1283,11 +1394,48 @@ impl SaveVaultApp {
             if let Ok(mut meta) = serde_json::from_str::<BackupMeta>(&raw) {
                 meta.pinned = !meta.pinned;
                 if let Ok(updated) = serde_json::to_string_pretty(&meta) {
-                    let _ = fs::write(&meta_path, updated);
+                    if let Err(err) = write_json_atomic(&meta_path, &updated) {
+                        self.set_status(format!("Error: {err}"), true);
+                        return;
+                    }
                 }
                 self.refresh_backups();
+                self.play_sound(SoundKind::Notify);
             }
         }
+    }
+
+    fn open_zip_viewer(&mut self, zip_path_str: &str, comment: &str) {
+        let t = get_texts(self.settings.language);
+        let Ok(file) = File::open(zip_path_str) else {
+            self.set_status(t.zip_open_error, true);
+            return;
+        };
+        let reader = BufReader::new(file);
+        let Ok(mut archive) = ZipArchive::new(reader) else {
+            self.set_status(t.zip_read_error, true);
+            return;
+        };
+
+        let mut entries = Vec::with_capacity(archive.len());
+        for i in 0..archive.len() {
+            if let Ok(entry) = archive.by_index(i) {
+                let size_kb = (entry.size() as f64 / 1024.0 * 10.0).round() / 10.0;
+                entries.push(ZipEntryInfo {
+                    path: entry.name().to_string(),
+                    size_kb,
+                    is_dir: entry.is_dir(),
+                });
+            }
+        }
+
+        self.zip_viewer = Some(ZipViewerState {
+            title: comment.to_string(),
+            entries,
+            search: String::new(),
+            opened_at: Instant::now(),
+        });
+        self.play_sound(SoundKind::Notify);
     }
 
     fn restore_backup(&mut self, zip_path_str: &str) {
@@ -1295,8 +1443,33 @@ impl SaveVaultApp {
         let Some(idx) = self.selected_idx else { return };
         let Some(profile) = self.profiles.get(idx).cloned() else { return };
 
+        // 1. Открываем и валидируем архив ДО любых изменений целевой папки.
+        let archive_file = match File::open(zip_path_str) {
+            Ok(f) => f,
+            Err(e) => {
+                self.set_status(format!("Error: {e}"), true);
+                self.play_sound(SoundKind::Error);
+                return;
+            }
+        };
+        let reader = BufReader::with_capacity(256 * 1024, archive_file);
+        let mut archive = match ZipArchive::new(reader) {
+            Ok(a) if !a.is_empty() => a,
+            Ok(_) => {
+                self.set_status("Error: empty backup archive", true);
+                self.play_sound(SoundKind::Error);
+                return;
+            }
+            Err(e) => {
+                self.set_status(format!("Error: {e}"), true);
+                self.play_sound(SoundKind::Error);
+                return;
+            }
+        };
+
+        // 2. Страховочный автобэкап с проверкой результата.
         if self.settings.auto_backup_on_restore {
-            let _ = Self::perform_backup_job(
+            if let Err(e) = Self::perform_backup_job(
                 &self.data_dir,
                 &profile,
                 t.auto_safety_comment,
@@ -1306,39 +1479,66 @@ impl SaveVaultApp {
                 &[],
                 None,
                 None,
-            );
-        }
-
-        let target = Path::new(&profile.target_path);
-        if target.exists() {
-            if target.is_file() {
-                let _ = fs::remove_file(target);
-            } else {
-                let _ = fs::remove_dir_all(target);
+            ) {
+                self.set_status(format!("Safety backup failed: {e}"), true);
+                self.play_sound(SoundKind::Error);
+                return;
             }
         }
-        if let Err(e) = fs::create_dir_all(target) {
-            self.status_msg = Some((format!("Error: {e}"), true));
+
+        // 3. Распаковка во временную папку рядом с target и безопасная замена.
+        let target = Path::new(&profile.target_path);
+        let parent = target.parent().unwrap_or_else(|| Path::new("."));
+        let _ = fs::create_dir_all(parent);
+        let stage_dir = parent.join(format!(
+            ".savevault_restore_stage_{}_{}",
+            std::process::id(),
+            Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        if let Err(e) = fs::create_dir_all(&stage_dir) {
+            self.set_status(format!("Error: {e}"), true);
+            self.play_sound(SoundKind::Error);
+            return;
+        }
+        if let Err(e) = archive.extract(&stage_dir) {
+            let _ = fs::remove_dir_all(&stage_dir);
+            self.set_status(format!("Error: {e}"), true);
+            self.play_sound(SoundKind::Error);
             return;
         }
 
-        match File::open(zip_path_str) {
-            Ok(file) => {
-                let reader = BufReader::with_capacity(256 * 1024, file);
-                match ZipArchive::new(reader) {
-                    Ok(mut archive) => {
-                        if let Err(e) = archive.extract(target) {
-                            self.status_msg = Some((format!("Error: {e}"), true));
-                            return;
-                        }
-                        self.refresh_backups();
-                        self.status_msg = Some((t.restored_ok.to_string(), false));
-                    }
-                    Err(e) => self.status_msg = Some((format!("Error: {e}"), true)),
-                }
+        let backup_old = parent.join(format!(
+            ".savevault_restore_old_{}_{}",
+            std::process::id(),
+            Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let had_old = target.exists();
+        if had_old {
+            if let Err(e) = fs::rename(target, &backup_old) {
+                let _ = fs::remove_dir_all(&stage_dir);
+                self.set_status(format!("Error: {e}"), true);
+                self.play_sound(SoundKind::Error);
+                return;
             }
-            Err(e) => self.status_msg = Some((format!("Error: {e}"), true)),
         }
+
+        if let Err(e) = fs::rename(&stage_dir, target) {
+            if had_old {
+                let _ = fs::rename(&backup_old, target);
+            }
+            let _ = fs::remove_dir_all(&stage_dir);
+            self.set_status(format!("Error: {e}"), true);
+            self.play_sound(SoundKind::Error);
+            return;
+        }
+
+        if had_old {
+            let _ = fs::remove_dir_all(&backup_old);
+        }
+
+        self.refresh_backups();
+        self.set_status(t.restored_ok, false);
+        self.play_sound(SoundKind::Success);
     }
 
     fn delete_backup(&mut self, zip_path_str: &str) {
@@ -1348,7 +1548,8 @@ impl SaveVaultApp {
         let _ = fs::remove_file(zip_path);
         let _ = fs::remove_file(meta_path);
         self.refresh_backups();
-        self.status_msg = Some((t.snapshot_deleted.to_string(), false));
+        self.set_status(t.snapshot_deleted, false);
+        self.play_sound(SoundKind::Delete);
     }
 
     fn open_in_explorer(path: &Path) {
@@ -1364,11 +1565,22 @@ impl SaveVaultApp {
             let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
         }
     }
+
 }
 
 impl eframe::App for SaveVaultApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let t = get_texts(self.settings.language);
+
+        let now = Instant::now();
+        let dt = self
+            .last_frame_time
+            .map(|prev| now.duration_since(prev).as_secs_f32().min(0.05))
+            .unwrap_or(0.016);
+        self.last_frame_time = Some(now);
+        self.elapsed_time += dt;
+
+        let mut needs_continuous_repaint = false;
 
         if let Some(rx) = &self.update_rx {
             if let Ok(rel) = rx.try_recv() {
@@ -1385,22 +1597,38 @@ impl eframe::App for SaveVaultApp {
                     Ok(()) => {
                         self.comment_input.clear();
                         self.refresh_backups();
-                        self.status_msg = Some((t.backup_created.to_string(), false));
+                        self.set_status(t.backup_created, false);
+                        self.play_sound(SoundKind::Success);
+                        self.last_backup_flash = Some(Instant::now());
                     }
                     Err(e) => {
-                        self.status_msg = Some((e, true));
+                        self.set_status(e, true);
                     }
+                }
+                if self.settings.notify_on_complete {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                        egui::UserAttentionType::Informational,
+                    ));
                 }
             }
         }
 
         let is_archiving = self.backup_rx.is_some();
+        if is_archiving {
+            needs_continuous_repaint = true;
+        }
+
         let progress_vals = self.backup_progress.as_ref().map(|p| {
             (
                 p.0.load(Ordering::Relaxed),
                 p.1.load(Ordering::Relaxed),
             )
         });
+
+        let view_alpha = self.anim_factor(self.view_changed_at, 0.16);
+        if view_alpha < 1.0 {
+            needs_continuous_repaint = true;
+        }
 
         // Левая боковая панель
         egui::SidePanel::left("left_sidebar")
@@ -1434,7 +1662,7 @@ impl eframe::App for SaveVaultApp {
                     self.new_profile_name.clear();
                     self.new_profile_path = None;
                     self.new_profile_size_mb = None;
-                    self.active_view = ActiveView::AddProfile;
+                    self.switch_view(ActiveView::AddProfile);
                 }
 
                 ui.add_space(6.0);
@@ -1452,7 +1680,7 @@ impl eframe::App for SaveVaultApp {
                     )
                     .clicked()
                 {
-                    self.active_view = ActiveView::Settings;
+                    self.switch_view(ActiveView::Settings);
                 }
 
                 ui.add_space(10.0);
@@ -1506,6 +1734,7 @@ impl eframe::App for SaveVaultApp {
                     let removed = self.profiles.remove(i);
                     let _ = fs::remove_dir_all(self.data_dir.join("backups").join(&removed.id));
                     self.save_profiles();
+                    self.play_sound(SoundKind::Delete);
                     if self.profiles.is_empty() {
                         self.selected_idx = None;
                         self.backups.clear();
@@ -1517,6 +1746,7 @@ impl eframe::App for SaveVaultApp {
 
         // Правая основная панель
         egui::CentralPanel::default().show(ctx, |ui| {
+            ui.set_opacity(view_alpha);
             ui.add_space(8.0);
 
             if let Some(rel) = self.latest_release.clone() {
@@ -1543,21 +1773,32 @@ impl eframe::App for SaveVaultApp {
             }
 
             if let Some((msg, is_err)) = self.status_msg.clone() {
+                let banner_alpha = self
+                    .status_shown_at
+                    .map(|ts| self.anim_factor(ts, 0.18))
+                    .unwrap_or(1.0);
+                if banner_alpha < 1.0 {
+                    needs_continuous_repaint = true;
+                }
+
                 let color = if is_err {
                     egui::Color32::from_rgb(248, 113, 113)
                 } else {
                     egui::Color32::from_rgb(74, 222, 128)
                 };
-                egui::Frame::group(ui.style())
-                    .fill(egui::Color32::from_rgb(30, 34, 44))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(msg).color(color));
-                            if ui.small_button(t.hide).clicked() {
-                                self.status_msg = None;
-                            }
+                ui.scope(|ui| {
+                    ui.set_opacity(banner_alpha);
+                    egui::Frame::group(ui.style())
+                        .fill(egui::Color32::from_rgb(30, 34, 44))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(msg).color(color));
+                                if ui.small_button(t.hide).clicked() {
+                                    self.status_msg = None;
+                                }
+                            });
                         });
-                    });
+                });
                 ui.add_space(8.0);
             }
 
@@ -1600,11 +1841,14 @@ impl eframe::App for SaveVaultApp {
                                     }
                                 }
 
-                                let path_text = match (&self.new_profile_path, self.new_profile_size_mb) {
-                                    (Some(p), Some(mb)) => format!("{} ({} MB)", p.display(), mb),
-                                    (Some(p), None) => p.display().to_string(),
-                                    _ => t.no_folder_selected.to_string(),
-                                };
+                                let path_text =
+                                    match (&self.new_profile_path, self.new_profile_size_mb) {
+                                        (Some(p), Some(mb)) => {
+                                            format!("{} ({} MB)", p.display(), mb)
+                                        }
+                                        (Some(p), None) => p.display().to_string(),
+                                        _ => t.no_folder_selected.to_string(),
+                                    };
                                 ui.label(egui::RichText::new(path_text).small().weak());
                             });
 
@@ -1629,15 +1873,13 @@ impl eframe::App for SaveVaultApp {
                                             self.save_profiles();
                                             let last = self.profiles.len() - 1;
                                             self.select_profile(last);
-                                            self.status_msg =
-                                                Some((t.profile_created.to_string(), false));
+                                            self.set_status(t.profile_created, false);
+                                            self.play_sound(SoundKind::Success);
                                         } else {
-                                            self.status_msg =
-                                                Some((t.fill_all_fields.to_string(), true));
+                                            self.set_status(t.fill_all_fields, true);
                                         }
                                     } else {
-                                        self.status_msg =
-                                            Some((t.fill_all_fields.to_string(), true));
+                                        self.set_status(t.fill_all_fields, true);
                                     }
                                 }
 
@@ -1645,7 +1887,7 @@ impl eframe::App for SaveVaultApp {
                                     .add_sized([100.0, 32.0], egui::Button::new(t.cancel))
                                     .clicked()
                                 {
-                                    self.active_view = ActiveView::Main;
+                                    self.switch_view(ActiveView::Main);
                                 }
                             });
                         });
@@ -1659,11 +1901,159 @@ impl eframe::App for SaveVaultApp {
                                 .add_sized([90.0, 30.0], egui::Button::new(t.back_btn))
                                 .clicked()
                             {
-                                self.active_view = ActiveView::Main;
+                                self.switch_view(ActiveView::Main);
                             }
                         });
 
                         ui.add_space(12.0);
+
+                        // Экспорт и импорт профилей (JSON) и пакетов со снапшотами (.svpack)
+                        egui::Frame::group(ui.style())
+                            .fill(egui::Color32::from_rgb(27, 31, 40))
+                            .inner_margin(14.0)
+                            .show(ui, |ui| {
+                                ui.label(egui::RichText::new(t.profiles_io_label).strong());
+                                ui.label(egui::RichText::new(t.profiles_io_hint).small().weak());
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .add_enabled(
+                                            !self.profiles.is_empty(),
+                                            egui::Button::new(t.export_profiles_btn)
+                                                .fill(egui::Color32::from_rgb(37, 99, 235))
+                                                .min_size(egui::vec2(125.0, 32.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.export_profiles();
+                                    }
+
+                                    if ui
+                                        .add_sized(
+                                            [125.0, 32.0],
+                                            egui::Button::new(t.import_profiles_btn),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.import_profiles();
+                                    }
+
+                                    let active_prof =
+                                        self.selected_idx.and_then(|i| self.profiles.get(i)).cloned();
+                                    if ui
+                                        .add_enabled(
+                                            active_prof.is_some(),
+                                            egui::Button::new(t.export_pack_btn)
+                                                .fill(egui::Color32::from_rgb(22, 163, 74))
+                                                .min_size(egui::vec2(135.0, 32.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        if let Some(prof) = active_prof {
+                                            self.export_profile_pack(&prof);
+                                        }
+                                    }
+
+                                    if ui
+                                        .add_sized(
+                                            [135.0, 32.0],
+                                            egui::Button::new(t.import_pack_btn),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.import_profile_pack();
+                                    }
+                                });
+                            });
+
+                        ui.add_space(10.0);
+
+                        // Анимации и сезонный снег
+                        egui::Frame::group(ui.style())
+                            .fill(egui::Color32::from_rgb(27, 31, 40))
+                            .inner_margin(14.0)
+                            .show(ui, |ui| {
+                                ui.label(egui::RichText::new(t.visuals_label).strong());
+                                ui.add_space(4.0);
+                                if ui
+                                    .checkbox(
+                                        &mut self.settings.animations_enabled,
+                                        t.animations_checkbox,
+                                    )
+                                    .changed()
+                                {
+                                    self.save_settings();
+                                }
+
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(egui::RichText::new(t.snow_label).small());
+                                    let modes = [
+                                        (SnowMode::Auto, t.snow_auto),
+                                        (SnowMode::On, t.snow_on),
+                                        (SnowMode::Off, t.snow_off),
+                                    ];
+                                    for (mode_val, label) in modes {
+                                        let active = self.settings.snow_mode == mode_val;
+                                        let fill = if active {
+                                            egui::Color32::from_rgb(37, 99, 235)
+                                        } else {
+                                            egui::Color32::from_rgb(36, 41, 54)
+                                        };
+                                        if ui
+                                            .add_sized(
+                                                [145.0, 28.0],
+                                                egui::Button::new(label).fill(fill),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.settings.snow_mode = mode_val;
+                                            self.save_settings();
+                                        }
+                                    }
+                                });
+                            });
+
+                        ui.add_space(10.0);
+
+                        // Звуки и уведомления
+                        egui::Frame::group(ui.style())
+                            .fill(egui::Color32::from_rgb(27, 31, 40))
+                            .inner_margin(14.0)
+                            .show(ui, |ui| {
+                                ui.label(egui::RichText::new(t.sound_notify_label).strong());
+                                ui.add_space(4.0);
+                                if ui
+                                    .checkbox(
+                                        &mut self.settings.sound_enabled,
+                                        t.sound_enabled_checkbox,
+                                    )
+                                    .changed()
+                                {
+                                    self.save_settings();
+                                }
+
+                                ui.add_space(4.0);
+                                ui.add_enabled_ui(self.settings.sound_enabled, |ui| {
+                                    self.render_sound_row(ui, SoundKind::Success, t.snd_success_label, &t);
+                                    self.render_sound_row(ui, SoundKind::Error, t.snd_error_label, &t);
+                                    self.render_sound_row(ui, SoundKind::Delete, t.snd_delete_label, &t);
+                                    self.render_sound_row(ui, SoundKind::Notify, t.snd_notify_label, &t);
+                                });
+
+                                ui.add_space(6.0);
+                                if ui
+                                    .checkbox(
+                                        &mut self.settings.notify_on_complete,
+                                        t.notify_taskbar_checkbox,
+                                    )
+                                    .changed()
+                                {
+                                    self.save_settings();
+                                }
+                            });
+
+                        ui.add_space(10.0);
 
                         // Язык
                         egui::Frame::group(ui.style())
@@ -1903,8 +2293,27 @@ impl eframe::App for SaveVaultApp {
                         self.selected_idx.and_then(|i| self.profiles.get(i)).cloned();
 
                     if let Some(profile) = current_profile {
-                        ui.heading(&profile.name);
-                        ui.label(egui::RichText::new(&profile.target_path).small().weak());
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.heading(&profile.name);
+                                ui.label(egui::RichText::new(&profile.target_path).small().weak());
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add_enabled(
+                                            !is_archiving,
+                                            egui::Button::new(t.export_pack_btn)
+                                                .min_size(egui::vec2(125.0, 30.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.export_profile_pack(&profile);
+                                    }
+                                },
+                            );
+                        });
                         ui.add_space(12.0);
 
                         egui::Frame::group(ui.style())
@@ -1955,9 +2364,19 @@ impl eframe::App for SaveVaultApp {
                                     if let Some((done, total)) = progress_vals {
                                         if total > 0 {
                                             ui.add_space(6.0);
-                                            let frac = (done as f32 / total as f32).clamp(0.0, 1.0);
+                                            let target_frac =
+                                                (done as f32 / total as f32).clamp(0.0, 1.0);
+                                            let smooth_frac = if self.settings.animations_enabled {
+                                                ctx.animate_value_with_time(
+                                                    egui::Id::new("backup_progress_smooth"),
+                                                    target_frac,
+                                                    0.18,
+                                                )
+                                            } else {
+                                                target_frac
+                                            };
                                             ui.add(
-                                                egui::ProgressBar::new(frac)
+                                                egui::ProgressBar::new(smooth_frac)
                                                     .desired_height(6.0)
                                                     .show_percentage(),
                                             );
@@ -1975,19 +2394,50 @@ impl eframe::App for SaveVaultApp {
                         );
                         ui.add_space(6.0);
 
+                        let mut view_target: Option<(String, String)> = None;
                         let mut pin_target: Option<String> = None;
                         let mut restore_target: Option<String> = None;
                         let mut delete_target: Option<String> = None;
+
+                        let flash_ratio = self
+                            .last_backup_flash
+                            .and_then(|ts| {
+                                if !self.settings.animations_enabled {
+                                    return None;
+                                }
+                                let el = ts.elapsed().as_secs_f32();
+                                if el < 1.2 {
+                                    needs_continuous_repaint = true;
+                                    Some(1.0 - (el / 1.2))
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0.0);
+
+                        let first_unpinned_idx = self.backups.iter().position(|b| !b.pinned);
 
                         egui::ScrollArea::vertical().show(ui, |ui| {
                             if self.backups.is_empty() {
                                 ui.add_space(20.0);
                                 ui.label(egui::RichText::new(t.no_snapshots).weak());
                             } else {
-                                for b in &self.backups {
+                                for (idx, b) in self.backups.iter().enumerate() {
                                     ui.push_id(&b.zip_path, |ui| {
+                                        let card_fill = if Some(idx) == first_unpinned_idx
+                                            && flash_ratio > 0.0
+                                        {
+                                            egui::Color32::from_rgb(
+                                                (28.0 + 18.0 * flash_ratio) as u8,
+                                                (32.0 + 58.0 * flash_ratio) as u8,
+                                                (42.0 + 68.0 * flash_ratio) as u8,
+                                            )
+                                        } else {
+                                            egui::Color32::from_rgb(28, 32, 42)
+                                        };
+
                                         egui::Frame::group(ui.style())
-                                            .fill(egui::Color32::from_rgb(28, 32, 42))
+                                            .fill(card_fill)
                                             .inner_margin(10.0)
                                             .show(ui, |ui| {
                                                 ui.horizontal(|ui| {
@@ -2010,6 +2460,23 @@ impl eframe::App for SaveVaultApp {
                                                             .weak(),
                                                         );
                                                     });
+
+                                                    if ui
+                                                        .add_enabled(
+                                                            !is_archiving,
+                                                            egui::Button::new(t.files_btn)
+                                                                .fill(egui::Color32::from_rgb(
+                                                                    55, 65, 81,
+                                                                ))
+                                                                .min_size(egui::vec2(75.0, 30.0)),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        view_target = Some((
+                                                            b.zip_path.clone(),
+                                                            b.comment.clone(),
+                                                        ));
+                                                    }
 
                                                     let pin_label = if b.pinned {
                                                         t.unpin_btn
@@ -2071,6 +2538,9 @@ impl eframe::App for SaveVaultApp {
                             }
                         });
 
+                        if let Some((zp, comment)) = view_target {
+                            self.open_zip_viewer(&zp, &comment);
+                        }
                         if let Some(zp) = pin_target {
                             self.toggle_pin(&zp);
                         }
@@ -2090,13 +2560,19 @@ impl eframe::App for SaveVaultApp {
             }
         });
 
+        // Модальное окно «Что нового»
         if self.show_whats_new {
+            let modal_alpha = self.anim_factor(self.whats_new_opened_at, 0.18);
+            if modal_alpha < 1.0 {
+                needs_continuous_repaint = true;
+            }
             let mut close_modal = false;
             egui::Window::new(t.whats_new_title)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
+                    ui.set_opacity(modal_alpha);
                     for line in t.whats_new_items {
                         ui.label(format!("• {line}"));
                     }
@@ -2111,6 +2587,131 @@ impl eframe::App for SaveVaultApp {
                 self.settings.last_seen_version = CURRENT_VERSION.to_string();
                 self.save_settings();
             }
+        }
+
+        // Модальное окно просмотра содержимого ZIP
+        if let Some(viewer) = &mut self.zip_viewer {
+            let modal_alpha = if self.settings.animations_enabled {
+                let raw = (viewer.opened_at.elapsed().as_secs_f32() / 0.16).clamp(0.0, 1.0);
+                raw * raw * (3.0 - 2.0 * raw)
+            } else {
+                1.0
+            };
+            if modal_alpha < 1.0 {
+                needs_continuous_repaint = true;
+            }
+
+            let mut close_viewer = false;
+            egui::Window::new(format!("{} — {}", t.zip_viewer_title, viewer.title))
+                .collapsible(false)
+                .resizable(true)
+                .default_size([560.0, 420.0])
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_opacity(modal_alpha);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut viewer.search)
+                                .hint_text(t.zip_search_hint)
+                                .desired_width(250.0),
+                        );
+                        if ui.add_enabled(!viewer.search.is_empty(), egui::Button::new(t.zip_clear_search)).clicked() {
+                            viewer.search.clear();
+                        }
+                    });
+
+                    // Calculate after processing input so the counter and list update immediately.
+                    let query = viewer.search.trim().to_lowercase();
+                    let matches: Vec<_> = viewer.entries.iter()
+                        .filter(|item| query.is_empty() || item.path.to_lowercase().contains(&query))
+                        .collect();
+                    ui.label(
+                        egui::RichText::new(format!("{}/{}", matches.len(), viewer.entries.len()))
+                            .small()
+                            .weak(),
+                    );
+                    if matches.is_empty() {
+                        ui.label(t.zip_empty_results);
+                    }
+                    ui.add_space(8.0);
+
+                    egui::ScrollArea::vertical()
+                        .max_height(310.0)
+                        .show(ui, |ui| {
+                            for item in matches {
+                                ui.horizontal(|ui| {
+                                    if item.is_dir {
+                                        ui.label(
+                                            egui::RichText::new(format!("📁 {}", item.path))
+                                                .weak(),
+                                        );
+                                    } else {
+                                        ui.label(format!("📄 {}", item.path));
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{} KB",
+                                                        item.size_kb
+                                                    ))
+                                                    .small()
+                                                    .weak(),
+                                                );
+                                            },
+                                        );
+                                    }
+                                });
+                            }
+                        });
+
+                    ui.add_space(8.0);
+                    if ui.button(t.close_btn).clicked() {
+                        close_viewer = true;
+                    }
+                });
+
+            if close_viewer {
+                self.zip_viewer = None;
+            }
+        }
+
+        // Сезонный эффект снега (не перекрывает клики)
+        if self.is_snow_active() {
+            needs_continuous_repaint = true;
+            let screen = ctx.screen_rect();
+            let width = screen.width().max(400.0);
+            let height = screen.height().max(300.0);
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("snow_overlay"),
+            ));
+
+            for flake in &mut self.snow_flakes {
+                flake.y += flake.speed_y * dt;
+                let sway = (self.elapsed_time * flake.sway_freq + flake.phase).sin()
+                    * flake.sway_amp
+                    * dt;
+                flake.x += sway;
+
+                if flake.y > height + 8.0 {
+                    flake.y = -6.0;
+                }
+                if flake.x > width + 8.0 {
+                    flake.x -= width + 16.0;
+                } else if flake.x < -8.0 {
+                    flake.x += width + 16.0;
+                }
+
+                let color = egui::Color32::from_rgba_unmultiplied(226, 240, 255, flake.alpha);
+                painter.circle_filled(egui::pos2(flake.x, flake.y), flake.radius, color);
+            }
+        }
+
+        if needs_continuous_repaint {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else if self.settings.snow_mode == SnowMode::Auto {
+            ctx.request_repaint_after(Duration::from_secs(60));
         }
     }
 }
