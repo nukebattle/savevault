@@ -32,34 +32,19 @@ No installation. No unnecessary complexity.
 
 ## ✨ Features
 
-- 🎮 **Game Profiles** — organize backup locations
-  for individual games and mod collections.
-
-- 📦 **ZIP Snapshots** — save compressed copies with
-  dates, file sizes, and personal descriptions.
-
-- 🛡️ **Rollback Protection** — preserve your current
-  files before restoring a previous backup.
-
-- ⚡ **Background Processing** — continue using
-  the interface while archives are being created.
-
-- 📏 **Folder Size Protection** — configure limits
-  to avoid backing up excessively large directories.
-
-- 🔄 **Automatic Snapshot Rotation** — manage
-  storage by limiting the number of retained backups.
-
-- 🌍 **Multilingual Interface** — available in
-  eight languages.
-
-- 🔔 **Update Notifications** — discover new
-  releases directly from the application.
-
-- 📋 **What's New** — view changes after updating.
-
-- 💻 **Portable Application** — a standalone
-  executable without additional runtime dependencies.
+- 🎮 **Game Profiles** — organize game saves, mods, and configurations into separate profiles.
+- 🧠 **Smart Backup** — detect changed, added, and deleted files through byte-by-byte comparison, automatically skipping identical backups.
+- 📦 **ZIP Snapshots** — create compressed backups with timestamps, file sizes, and personal notes.
+- 🛡️ **Safe Restoration** — optionally create a safety backup before restoring previous files.
+- ✅ **Verify All** — check backup integrity using CRC32 and file-size validation, with background progress and detailed results.
+- 🔒 **Atomic Backups** — validate ZIP archives before finalizing them and protect existing backups against accidental overwrites.
+- 💾 **Reliable Data Storage** — use atomic JSON writes for application settings, profiles, and backup metadata.
+- ⚡ **Background Operations** — perform backup and verification tasks without freezing the interface.
+- 🔄 **Automatic Rotation** — limit the number of retained snapshots per profile.
+- 📏 **Folder Size Limits** — avoid accidentally archiving oversized directories.
+- 🌍 **8 Languages** — English, Ukrainian, Russian, German, Spanish, French, Portuguese, and Turkish.
+- 🔔 **Update Notifications** — check for new releases and review changes in the What's New dialog.
+- 💻 **Portable Windows App** — run SaveVault directly without an installer.
 
 ## 📥 Download
 
