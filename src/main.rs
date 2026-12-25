@@ -5,6 +5,7 @@ mod sound_ui;
 mod integrity;
 mod atomic_backup;
 mod smart_backup;
+mod guardian;
 
 use i18n::{get_texts, Language};
 use chrono::{Datelike, Local};
@@ -374,6 +375,8 @@ struct AppSettings {
     auto_backup_on_restore: bool,
     #[serde(default = "default_true")]
     smart_backup_enabled: bool,
+    #[serde(default)]
+    guardian: guardian::Settings,
     #[serde(default = "default_max_backups")]
     max_backups_per_profile: usize,
     #[serde(default = "default_max_folder_mb")]
@@ -410,6 +413,7 @@ impl Default for AppSettings {
             language: Language::Ru,
             auto_backup_on_restore: true,
             smart_backup_enabled: true,
+            guardian: guardian::Settings::default(),
             max_backups_per_profile: default_max_backups(),
             max_folder_size_mb: default_max_folder_mb(),
             compression_mode: CompressionMode::Fast,
@@ -529,6 +533,8 @@ struct SaveVaultApp {
     status_shown_at: Option<Instant>,
     last_backup_flash: Option<Instant>,
     backup_rx: Option<Receiver<Result<BackupOutcome, String>>>,
+    backup_job: Option<(String, String, bool)>,
+    guardian: guardian::State,
     backup_progress: Option<Arc<(AtomicUsize, AtomicUsize, AtomicUsize)>>,
     integrity: integrity::VerifyState,
     show_whats_new: bool,
@@ -586,6 +592,7 @@ impl SaveVaultApp {
         let _ = fs::create_dir_all(data_dir.join("backups"));
 
         let now = Instant::now();
+        let guardian = guardian::State::load(&data_dir);
         let mut app = Self {
             data_dir,
             settings: AppSettings::default(),
@@ -602,6 +609,8 @@ impl SaveVaultApp {
             status_shown_at: None,
             last_backup_flash: None,
             backup_rx: None,
+            backup_job: None,
+            guardian,
             backup_progress: None,
             integrity: integrity::VerifyState::default(),
             show_whats_new: false,
@@ -1171,35 +1180,19 @@ impl SaveVaultApp {
         (bytes as f64 / (1024.0 * 1024.0) * 100.0).round() / 100.0
     }
 
-    fn start_backup_async(&mut self, ctx: &egui::Context, profile: Profile, comment: String) {
+    fn start_backup_async(&mut self, ctx: &egui::Context, profile: Profile, comment: String, automatic: bool) {
         if self.backup_rx.is_some() || self.integrity.running() {
             return;
         }
         self.integrity.invalidate();
 
         let t = get_texts(self.settings.language);
-        let target = Path::new(&profile.target_path);
-        if !target.exists() {
-            self.set_status(format!("Path not found: {}", profile.target_path), true);
-            return;
-        }
-
-        if self.settings.max_folder_size_mb > 0 {
-            let size_bytes = Self::calculate_path_size(target);
-            let size_mb = size_bytes / (1024 * 1024);
-            if size_mb > self.settings.max_folder_size_mb {
-                self.set_status(
-                    (t.folder_too_large)(size_mb, self.settings.max_folder_size_mb),
-                    true,
-                );
-                return;
-            }
-        }
-
         let data_dir = self.data_dir.clone();
-        let default_comment = t.default_comment.to_string();
+        let default_comment = if automatic { "Guardian".to_string() } else { t.default_comment.to_string() };
         let max_backups = self.settings.max_backups_per_profile;
-        let smart_backup = self.settings.smart_backup_enabled && comment.trim().is_empty();
+        let max_folder_mb = self.settings.max_folder_size_mb;
+        let folder_too_large = t.folder_too_large;
+        let smart_backup = automatic || (self.settings.smart_backup_enabled && comment.trim().is_empty());
         let compression_mode = self.settings.compression_mode;
         let ignore_patterns = Self::parse_ignore_patterns(&self.settings.ignore_patterns);
         let ctx_clone = ctx.clone();
@@ -1210,9 +1203,26 @@ impl SaveVaultApp {
 
         let (tx, rx) = mpsc::channel();
         self.backup_rx = Some(rx);
+        self.backup_job = Some((profile.id.clone(), profile.name.clone(), automatic));
 
         thread::spawn(move || {
-            let res = Self::perform_backup_job(
+            let res = (|| {
+                let target = Path::new(&profile.target_path);
+                if automatic {
+                    guardian::check_source(&data_dir, &profile, max_folder_mb)?;
+                } else {
+                    if !target.exists() {
+                        return Err(format!("Path not found: {}", profile.target_path));
+                    }
+                    if max_folder_mb > 0 {
+                        let size_mb = Self::calculate_path_size(target) / (1024 * 1024);
+                        if size_mb > max_folder_mb {
+                            return Err(folder_too_large(size_mb, max_folder_mb));
+                        }
+                    }
+                }
+                let _pending = guardian::pending(&data_dir, &profile)?;
+                Self::perform_backup_job(
                 &data_dir,
                 &profile,
                 &comment,
@@ -1221,9 +1231,11 @@ impl SaveVaultApp {
                 compression_mode,
                 &ignore_patterns,
                 smart_backup,
+                automatic,
                 Some(&progress_worker),
                 Some(&ctx_clone),
-            );
+                )
+            })();
             let _ = tx.send(res);
             ctx_clone.request_repaint();
         });
@@ -1239,6 +1251,7 @@ impl SaveVaultApp {
         compression_mode: CompressionMode,
         ignore_patterns: &[String],
         smart_backup: bool,
+        verify_source: bool,
         progress: Option<&Arc<(AtomicUsize, AtomicUsize, AtomicUsize)>>,
         ctx: Option<&egui::Context>,
     ) -> Result<BackupOutcome, String> {
@@ -1331,6 +1344,16 @@ impl SaveVaultApp {
         if let Some(prog) = progress { prog.2.store(2, Ordering::Relaxed); }
         if let Some(c) = ctx { c.request_repaint(); }
         atomic_backup::seal(&staged)?;
+        if verify_source {
+            // A game may still be writing to the save. Do not publish a snapshot
+            // which no longer matches its source; retry on the next scheduled check.
+            guardian::check_source(data_dir, profile, 0)?;
+            if !smart_backup::matches_source(staged.path(), target, |rel, name, is_dir| {
+                Self::is_ignored(rel, name, is_dir, ignore_patterns)
+            }).unwrap_or(false) {
+                return Err("Guardian: source changed during the backup; will retry on the next check".into());
+            }
+        }
 
         let meta = BackupMeta {
             timestamp: pretty_time,
@@ -1524,6 +1547,7 @@ impl SaveVaultApp {
                 self.settings.compression_mode,
                 &[],
                 false,
+                false,
                 None,
                 None,
             ) {
@@ -1647,24 +1671,35 @@ impl eframe::App for SaveVaultApp {
             if let Some(result) = result {
                 self.backup_rx = None;
                 self.backup_progress = None;
+                let (id, name, automatic) = self.backup_job.take().unwrap_or_default();
+                let (outcome, detail) = match &result {
+                    Ok(BackupOutcome::Created) => (guardian::Outcome::Created, String::new()),
+                    Ok(BackupOutcome::Unchanged) => (guardian::Outcome::Unchanged, String::new()),
+                    Err(e) => (guardian::Outcome::Failed, e.clone()),
+                };
+                self.guardian.record(&self.data_dir, name.clone(), automatic, outcome, detail);
+                if automatic { self.guardian.finished(&id, &self.settings.guardian); }
+                let prefix = if automatic { format!("Guardian · {name}: ") } else { String::new() };
+                let quiet = automatic && outcome == guardian::Outcome::Unchanged;
                 match result {
                     Ok(BackupOutcome::Created) => {
-                        self.comment_input.clear();
+                        if !automatic { self.comment_input.clear(); }
                         self.refresh_backups();
-                        self.set_status(t.backup_created, false);
+                        self.set_status(format!("{prefix}{}", t.backup_created), false);
                         self.play_sound(SoundKind::Success);
                         self.last_backup_flash = Some(Instant::now());
                     }
                     Ok(BackupOutcome::Unchanged) => {
-                        self.set_status(t.smart_skipped, false);
-                        self.play_sound(SoundKind::Notify);
+                        if !quiet {
+                            self.set_status(t.smart_skipped, false);
+                            self.play_sound(SoundKind::Notify);
+                        }
                     }
                     Err(e) => {
-                        self.set_status(e, true);
-                        self.play_sound(SoundKind::Error);
+                        self.set_status(format!("{prefix}{e}"), true);
                     }
                 }
-                if self.settings.notify_on_complete {
+                if !quiet && self.settings.notify_on_complete {
                     ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
                         egui::UserAttentionType::Informational,
                     ));
@@ -1673,6 +1708,13 @@ impl eframe::App for SaveVaultApp {
         }
 
         self.integrity.poll(ctx);
+        self.guardian.poll_recovery();
+        let idle = self.backup_rx.is_none() && !self.integrity.running() && !self.guardian.recovery_running() && !self.show_whats_new;
+        if let Some(id) = self.guardian.next(ctx, &self.settings.guardian, &self.profiles, idle) {
+            if let Some(profile) = self.profiles.iter().find(|p| p.id == id).cloned() {
+                self.start_backup_async(ctx, profile, String::new(), true);
+            }
+        }
         let is_archiving = self.backup_rx.is_some();
         if is_archiving {
             needs_continuous_repaint = true;
@@ -1794,6 +1836,8 @@ impl eframe::App for SaveVaultApp {
                 if let Some(i) = to_delete {
                     self.integrity.invalidate();
                     let removed = self.profiles.remove(i);
+                    self.settings.guardian.remove(&removed.id);
+                    self.save_settings();
                     let _ = fs::remove_dir_all(self.data_dir.join("backups").join(&removed.id));
                     self.save_profiles();
                     self.play_sound(SoundKind::Delete);
@@ -1864,6 +1908,16 @@ impl eframe::App for SaveVaultApp {
                 ui.add_space(8.0);
             }
 
+            if self.guardian.has_interrupted() && self.active_view != ActiveView::Settings {
+                if ui.button(match self.settings.language {
+                    Language::Ru => "Guardian: отчёт о возможном сбое",
+                    Language::Uk => "Guardian: звіт про можливий збій",
+                    _ => "Guardian: recovery report",
+                }).clicked() { self.switch_view(ActiveView::Settings); }
+            }
+            if let Some((_, name, true)) = &self.backup_job {
+                ui.horizontal(|ui| { ui.spinner(); ui.label(format!("Guardian · {name}")); });
+            }
             self.integrity.show(ui, ctx, &self.data_dir.join("backups"), self.settings.language, !is_archiving);
             ui.add_space(8.0);
 
@@ -2214,6 +2268,18 @@ impl eframe::App for SaveVaultApp {
 
                         ui.add_space(10.0);
 
+                        // Guardian: scheduled backups, activity and crash report.
+                        egui::Frame::group(ui.style())
+                            .fill(egui::Color32::from_rgb(27, 31, 40))
+                            .inner_margin(14.0)
+                            .show(ui, |ui| {
+                                if self.guardian.show(ui, ctx, self.settings.language, &mut self.settings.guardian,
+                                    &self.profiles, is_archiving || self.integrity.running(), &self.data_dir) {
+                                    self.save_settings();
+                                }
+                            });
+                        ui.add_space(10.0);
+
                         // Лимит бэкапов на профиль (авто-ротация)
                         egui::Frame::group(ui.style())
                             .fill(egui::Color32::from_rgb(27, 31, 40))
@@ -2366,6 +2432,9 @@ impl eframe::App for SaveVaultApp {
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
                                 ui.heading(&profile.name);
+                                if self.settings.guardian.enabled(&profile.id) {
+                                    ui.label(egui::RichText::new("Guardian ●").small().color(egui::Color32::LIGHT_GREEN));
+                                }
                                 ui.label(egui::RichText::new(&profile.target_path).small().weak());
                             });
                             ui.with_layout(
@@ -2421,7 +2490,7 @@ impl eframe::App for SaveVaultApp {
                                         .clicked()
                                     {
                                         let comment = self.comment_input.clone();
-                                        self.start_backup_async(ctx, profile.clone(), comment);
+                                        self.start_backup_async(ctx, profile.clone(), comment, false);
                                     }
 
                                     if ui
