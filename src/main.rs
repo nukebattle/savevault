@@ -2,6 +2,9 @@
 
 mod i18n;
 mod sound_ui;
+mod integrity;
+mod atomic_backup;
+mod smart_backup;
 
 use i18n::{get_texts, Language};
 use chrono::{Datelike, Local};
@@ -369,6 +372,8 @@ fn default_ignore_patterns() -> String {
 struct AppSettings {
     language: Language,
     auto_backup_on_restore: bool,
+    #[serde(default = "default_true")]
+    smart_backup_enabled: bool,
     #[serde(default = "default_max_backups")]
     max_backups_per_profile: usize,
     #[serde(default = "default_max_folder_mb")]
@@ -404,6 +409,7 @@ impl Default for AppSettings {
         Self {
             language: Language::Ru,
             auto_backup_on_restore: true,
+            smart_backup_enabled: true,
             max_backups_per_profile: default_max_backups(),
             max_folder_size_mb: default_max_folder_mb(),
             compression_mode: CompressionMode::Fast,
@@ -501,6 +507,12 @@ enum ActiveView {
     Settings,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum BackupOutcome {
+    Created,
+    Unchanged,
+}
+
 struct SaveVaultApp {
     data_dir: PathBuf,
     settings: AppSettings,
@@ -516,8 +528,9 @@ struct SaveVaultApp {
     status_msg: Option<(String, bool)>,
     status_shown_at: Option<Instant>,
     last_backup_flash: Option<Instant>,
-    backup_rx: Option<Receiver<Result<(), String>>>,
-    backup_progress: Option<Arc<(AtomicUsize, AtomicUsize)>>,
+    backup_rx: Option<Receiver<Result<BackupOutcome, String>>>,
+    backup_progress: Option<Arc<(AtomicUsize, AtomicUsize, AtomicUsize)>>,
+    integrity: integrity::VerifyState,
     show_whats_new: bool,
     whats_new_opened_at: Instant,
     update_rx: Option<Receiver<Option<GithubRelease>>>,
@@ -590,6 +603,7 @@ impl SaveVaultApp {
             last_backup_flash: None,
             backup_rx: None,
             backup_progress: None,
+            integrity: integrity::VerifyState::default(),
             show_whats_new: false,
             whats_new_opened_at: now,
             update_rx: None,
@@ -907,6 +921,8 @@ impl SaveVaultApp {
     }
 
     fn import_profile_pack(&mut self) {
+        if self.integrity.running() || self.backup_rx.is_some() { return; }
+        self.integrity.invalidate();
         let t = get_texts(self.settings.language);
         let Some(pack_path) = rfd::FileDialog::new()
             .add_filter("SaveVault Pack", &["svpack", "zip"])
@@ -1156,9 +1172,10 @@ impl SaveVaultApp {
     }
 
     fn start_backup_async(&mut self, ctx: &egui::Context, profile: Profile, comment: String) {
-        if self.backup_rx.is_some() {
+        if self.backup_rx.is_some() || self.integrity.running() {
             return;
         }
+        self.integrity.invalidate();
 
         let t = get_texts(self.settings.language);
         let target = Path::new(&profile.target_path);
@@ -1182,11 +1199,12 @@ impl SaveVaultApp {
         let data_dir = self.data_dir.clone();
         let default_comment = t.default_comment.to_string();
         let max_backups = self.settings.max_backups_per_profile;
+        let smart_backup = self.settings.smart_backup_enabled && comment.trim().is_empty();
         let compression_mode = self.settings.compression_mode;
         let ignore_patterns = Self::parse_ignore_patterns(&self.settings.ignore_patterns);
         let ctx_clone = ctx.clone();
 
-        let progress = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+        let progress = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)));
         let progress_worker = Arc::clone(&progress);
         self.backup_progress = Some(progress);
 
@@ -1202,6 +1220,7 @@ impl SaveVaultApp {
                 max_backups,
                 compression_mode,
                 &ignore_patterns,
+                smart_backup,
                 Some(&progress_worker),
                 Some(&ctx_clone),
             );
@@ -1219,12 +1238,35 @@ impl SaveVaultApp {
         max_backups: usize,
         compression_mode: CompressionMode,
         ignore_patterns: &[String],
-        progress: Option<&Arc<(AtomicUsize, AtomicUsize)>>,
+        smart_backup: bool,
+        progress: Option<&Arc<(AtomicUsize, AtomicUsize, AtomicUsize)>>,
         ctx: Option<&egui::Context>,
-    ) -> Result<(), String> {
+    ) -> Result<BackupOutcome, String> {
         let target = Path::new(&profile.target_path);
         if !target.exists() {
             return Err(format!("Path not found: {}", profile.target_path));
+        }
+
+        let prof_dir = data_dir.join("backups").join(&profile.id);
+        fs::create_dir_all(&prof_dir).map_err(|e| e.to_string())?;
+        if target.is_dir() && prof_dir.canonicalize().map_err(|e| e.to_string())?
+            .starts_with(target.canonicalize().map_err(|e| e.to_string())?) {
+            return Err("The backup destination is inside the source directory".into());
+        }
+
+        if smart_backup && comment.trim().is_empty() {
+            if let Some(prog) = progress {
+                prog.2.store(1, Ordering::Relaxed);
+            }
+            if let Some(c) = ctx { c.request_repaint(); }
+            if smart_backup::same_as_latest(&prof_dir, target, |rel, name, is_dir| {
+                Self::is_ignored(rel, name, is_dir, ignore_patterns)
+            }) {
+                return Ok(BackupOutcome::Unchanged);
+            }
+            if let Some(prog) = progress {
+                prog.2.store(0, Ordering::Relaxed);
+            }
         }
 
         if let Some(prog) = progress {
@@ -1235,16 +1277,14 @@ impl SaveVaultApp {
             }
         }
 
-        let prof_dir = data_dir.join("backups").join(&profile.id);
-        fs::create_dir_all(&prof_dir).map_err(|e| e.to_string())?;
+        let now = Local::now();
+        let stamp = now.format("%Y-%m-%d_%H-%M-%S%.9f");
+        let pretty_time = now.format("%d.%m.%Y %H:%M:%S").to_string();
+        let mut staged = atomic_backup::stage(&prof_dir)?;
+        let unique = staged.path().file_stem().unwrap_or_default().to_string_lossy();
+        let zip_path = prof_dir.join(format!("{stamp}_{unique}.zip"));
 
-        let stamp = Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
-        let pretty_time = Local::now().format("%d.%m.%Y %H:%M:%S").to_string();
-        let zip_path = prof_dir.join(format!("{stamp}.zip"));
-        let meta_path = prof_dir.join(format!("{stamp}.json"));
-
-        let file = File::create(&zip_path).map_err(|e| e.to_string())?;
-        let writer = BufWriter::with_capacity(512 * 1024, file);
+        let writer = BufWriter::with_capacity(512 * 1024, staged.as_file_mut());
         let mut zip = ZipWriter::new(writer);
 
         let options = match compression_mode {
@@ -1287,6 +1327,10 @@ impl SaveVaultApp {
 
         let mut finished_writer = zip.finish().map_err(|e| e.to_string())?;
         finished_writer.flush().map_err(|e| e.to_string())?;
+        drop(finished_writer);
+        if let Some(prog) = progress { prog.2.store(2, Ordering::Relaxed); }
+        if let Some(c) = ctx { c.request_repaint(); }
+        atomic_backup::seal(&staged)?;
 
         let meta = BackupMeta {
             timestamp: pretty_time,
@@ -1301,10 +1345,10 @@ impl SaveVaultApp {
         };
 
         let meta_json = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
-        write_json_atomic(&meta_path, &meta_json).map_err(|e| e.to_string())?;
+        atomic_backup::publish(staged, &zip_path, &meta_json)?;
 
         Self::enforce_backup_limit(&prof_dir, max_backups);
-        Ok(())
+        Ok(BackupOutcome::Created)
     }
 
     fn enforce_backup_limit(prof_dir: &Path, max_backups: usize) {
@@ -1341,7 +1385,7 @@ impl SaveVaultApp {
         current: &Path,
         options: SimpleFileOptions,
         ignore_patterns: &[String],
-        progress: Option<&Arc<(AtomicUsize, AtomicUsize)>>,
+        progress: Option<&Arc<(AtomicUsize, AtomicUsize, AtomicUsize)>>,
         ctx: Option<&egui::Context>,
     ) -> Result<(), String> {
         for entry in fs::read_dir(current).map_err(|e| e.to_string())? {
@@ -1358,7 +1402,7 @@ impl SaveVaultApp {
 
             if is_dir {
                 if !rel_str.is_empty() {
-                    let _ = zip.add_directory(format!("{rel_str}/"), options);
+                    zip.add_directory(format!("{rel_str}/"), options).map_err(|e| e.to_string())?;
                 }
                 Self::add_dir_to_zip(
                     zip,
@@ -1439,6 +1483,8 @@ impl SaveVaultApp {
     }
 
     fn restore_backup(&mut self, zip_path_str: &str) {
+        if self.integrity.running() { return; }
+        self.integrity.invalidate();
         let t = get_texts(self.settings.language);
         let Some(idx) = self.selected_idx else { return };
         let Some(profile) = self.profiles.get(idx).cloned() else { return };
@@ -1477,6 +1523,7 @@ impl SaveVaultApp {
                 self.settings.max_backups_per_profile,
                 self.settings.compression_mode,
                 &[],
+                false,
                 None,
                 None,
             ) {
@@ -1542,6 +1589,8 @@ impl SaveVaultApp {
     }
 
     fn delete_backup(&mut self, zip_path_str: &str) {
+        if self.integrity.running() { return; }
+        self.integrity.invalidate();
         let t = get_texts(self.settings.language);
         let zip_path = Path::new(zip_path_str);
         let meta_path = zip_path.with_extension("json");
@@ -1590,19 +1639,29 @@ impl eframe::App for SaveVaultApp {
         }
 
         if let Some(rx) = &self.backup_rx {
-            if let Ok(result) = rx.try_recv() {
+            let result = match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err("Backup worker stopped unexpectedly".into())),
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
                 self.backup_rx = None;
                 self.backup_progress = None;
                 match result {
-                    Ok(()) => {
+                    Ok(BackupOutcome::Created) => {
                         self.comment_input.clear();
                         self.refresh_backups();
                         self.set_status(t.backup_created, false);
                         self.play_sound(SoundKind::Success);
                         self.last_backup_flash = Some(Instant::now());
                     }
+                    Ok(BackupOutcome::Unchanged) => {
+                        self.set_status(t.smart_skipped, false);
+                        self.play_sound(SoundKind::Notify);
+                    }
                     Err(e) => {
                         self.set_status(e, true);
+                        self.play_sound(SoundKind::Error);
                     }
                 }
                 if self.settings.notify_on_complete {
@@ -1613,11 +1672,13 @@ impl eframe::App for SaveVaultApp {
             }
         }
 
+        self.integrity.poll(ctx);
         let is_archiving = self.backup_rx.is_some();
         if is_archiving {
             needs_continuous_repaint = true;
         }
 
+        let backup_phase = self.backup_progress.as_ref().map(|p| p.2.load(Ordering::Relaxed)).unwrap_or(0);
         let progress_vals = self.backup_progress.as_ref().map(|p| {
             (
                 p.0.load(Ordering::Relaxed),
@@ -1717,7 +1778,7 @@ impl eframe::App for SaveVaultApp {
                                 {
                                     to_select = Some(i);
                                 }
-                                if ui.add_sized([28.0, 30.0], egui::Button::new("X")).clicked() {
+                                if ui.add_enabled(!is_archiving && !self.integrity.running(), egui::Button::new("X").min_size(egui::vec2(28.0, 30.0))).clicked() {
                                     to_delete = Some(i);
                                 }
                             });
@@ -1731,6 +1792,7 @@ impl eframe::App for SaveVaultApp {
                 }
 
                 if let Some(i) = to_delete {
+                    self.integrity.invalidate();
                     let removed = self.profiles.remove(i);
                     let _ = fs::remove_dir_all(self.data_dir.join("backups").join(&removed.id));
                     self.save_profiles();
@@ -1801,6 +1863,9 @@ impl eframe::App for SaveVaultApp {
                 });
                 ui.add_space(8.0);
             }
+
+            self.integrity.show(ui, ctx, &self.data_dir.join("backups"), self.settings.language, !is_archiving);
+            ui.add_space(8.0);
 
             match self.active_view {
                 ActiveView::AddProfile => {
@@ -1955,9 +2020,9 @@ impl eframe::App for SaveVaultApp {
                                     }
 
                                     if ui
-                                        .add_sized(
-                                            [135.0, 32.0],
-                                            egui::Button::new(t.import_pack_btn),
+                                        .add_enabled(
+                                            !is_archiving && !self.integrity.running(),
+                                            egui::Button::new(t.import_pack_btn).min_size(egui::vec2(135.0, 32.0)),
                                         )
                                         .clicked()
                                     {
@@ -2140,6 +2205,11 @@ impl eframe::App for SaveVaultApp {
                                 {
                                     self.save_settings();
                                 }
+                                ui.separator();
+                                if ui.checkbox(&mut self.settings.smart_backup_enabled, t.smart_enabled).changed() {
+                                    self.save_settings();
+                                }
+                                ui.label(egui::RichText::new(t.smart_hint).small().weak());
                             });
 
                         ui.add_space(10.0);
@@ -2303,7 +2373,7 @@ impl eframe::App for SaveVaultApp {
                                 |ui| {
                                     if ui
                                         .add_enabled(
-                                            !is_archiving,
+                                            !is_archiving && !self.integrity.running(),
                                             egui::Button::new(t.export_pack_btn)
                                                 .min_size(egui::vec2(125.0, 30.0)),
                                         )
@@ -2322,7 +2392,7 @@ impl eframe::App for SaveVaultApp {
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.add_enabled(
-                                        !is_archiving,
+                                        !is_archiving && !self.integrity.running(),
                                         egui::TextEdit::singleline(&mut self.comment_input)
                                             .hint_text(t.comment_hint)
                                             .desired_width(280.0),
@@ -2330,6 +2400,8 @@ impl eframe::App for SaveVaultApp {
 
                                     let btn_label = if is_archiving {
                                         match progress_vals {
+                                            _ if backup_phase == 1 => t.smart_comparing.to_string(),
+                                            _ if backup_phase == 2 => t.smart_sealing.to_string(),
                                             Some((done, total)) if total > 0 => {
                                                 format!("{} ({done}/{total})...", t.archiving)
                                             }
@@ -2341,7 +2413,7 @@ impl eframe::App for SaveVaultApp {
 
                                     if ui
                                         .add_enabled(
-                                            !is_archiving,
+                                            !is_archiving && !self.integrity.running(),
                                             egui::Button::new(btn_label)
                                                 .fill(egui::Color32::from_rgb(37, 99, 235))
                                                 .min_size(egui::vec2(155.0, 30.0)),
@@ -2360,7 +2432,12 @@ impl eframe::App for SaveVaultApp {
                                     }
                                 });
 
-                                if is_archiving {
+                                if is_archiving && backup_phase != 0 {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(if backup_phase == 1 { t.smart_comparing } else { t.smart_sealing });
+                                    });
+                                } else if is_archiving {
                                     if let Some((done, total)) = progress_vals {
                                         if total > 0 {
                                             ui.add_space(6.0);
@@ -2459,11 +2536,12 @@ impl eframe::App for SaveVaultApp {
                                                             .small()
                                                             .weak(),
                                                         );
+                                                        self.integrity.badge(ui, Path::new(&b.zip_path), self.settings.language);
                                                     });
 
                                                     if ui
                                                         .add_enabled(
-                                                            !is_archiving,
+                                                            !is_archiving && !self.integrity.running(),
                                                             egui::Button::new(t.files_btn)
                                                                 .fill(egui::Color32::from_rgb(
                                                                     55, 65, 81,
@@ -2491,7 +2569,7 @@ impl eframe::App for SaveVaultApp {
 
                                                     if ui
                                                         .add_enabled(
-                                                            !is_archiving,
+                                                            !is_archiving && !self.integrity.running(),
                                                             egui::Button::new(pin_label)
                                                                 .fill(pin_fill)
                                                                 .min_size(egui::vec2(95.0, 30.0)),
@@ -2503,7 +2581,7 @@ impl eframe::App for SaveVaultApp {
 
                                                     if ui
                                                         .add_enabled(
-                                                            !is_archiving,
+                                                            !is_archiving && !self.integrity.running(),
                                                             egui::Button::new(t.restore)
                                                                 .fill(egui::Color32::from_rgb(
                                                                     22, 163, 74,
@@ -2518,7 +2596,7 @@ impl eframe::App for SaveVaultApp {
 
                                                     if ui
                                                         .add_enabled(
-                                                            !is_archiving,
+                                                            !is_archiving && !self.integrity.running(),
                                                             egui::Button::new(t.delete_btn)
                                                                 .fill(egui::Color32::from_rgb(
                                                                     127, 29, 29,
